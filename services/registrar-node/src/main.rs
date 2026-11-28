@@ -3,8 +3,10 @@
 // Initial author: JINLIANG XU
 // Email: jlxufly@gmail.com
 
+mod admission;
 mod config;
 mod runtime_config;
+use admission::{readiness, spawn_worker, AdmissionMode, AdmissionState, WorkerInput};
 use config::*;
 
 use anyhow::{anyhow, Result};
@@ -66,6 +68,7 @@ struct AppState {
     client: reqwest::Client,
     recommender: Arc<SemanticRecommender>,
     stats_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
+    infrastructure_admission: AdmissionState,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -232,9 +235,48 @@ async fn async_main(config: Config) -> Result<()> {
         client: reqwest::Client::new(),
         recommender: Arc::new(SemanticRecommender::new()?),
         stats_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        infrastructure_admission: AdmissionState::default(),
     };
+    let admission_mode = config
+        .security
+        .infrastructure_admission
+        .mode
+        .parse::<AdmissionMode>()
+        .map_err(|error| anyhow!(error))?;
+    if admission_mode != AdmissionMode::Disabled
+        && config
+            .security
+            .infrastructure_admission
+            .runtime_endpoint
+            .is_some()
+    {
+        let endpoint =
+            config.server.endpoint.clone().ok_or_else(|| {
+                anyhow!("server.endpoint is required for infrastructure admission")
+            })?;
+        let did_document: DidDocument = state.data.read("did-document.json")?;
+        let did_document_hash = format!(
+            "sha256:{}",
+            hash_json_with_suite(CryptoSuite::Ed25519Sha256, &did_document)?
+        );
+        spawn_worker(WorkerInput {
+            config: config.security.infrastructure_admission.clone(),
+            root_endpoint: config.upstream.root_endpoint.clone(),
+            root_did: config.security.upstream.root_did.clone(),
+            subject_did: state.did.clone(),
+            endpoint,
+            did_document_hash,
+            signing_key: state.signing_key.clone(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?,
+            state: state.infrastructure_admission.clone(),
+        });
+    }
     let app = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/registrar/did", get(registrar_did_document))
         .route("/resources/register", post(register_resource_raw))
         .route("/resources/submit", post(register_resource_raw))
@@ -337,6 +379,31 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         node_type: "registrar".to_owned(),
         did: Some(state.did),
     })
+}
+
+async fn ready(State(state): State<AppState>) -> Response {
+    let mode = state
+        .config
+        .security
+        .infrastructure_admission
+        .mode
+        .parse::<AdmissionMode>()
+        .unwrap_or(AdmissionMode::Required);
+    let ready = readiness(mode, &state.infrastructure_admission);
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "admissionMode": state.config.security.infrastructure_admission.mode,
+            "rootAdmissionReady": ready,
+        })),
+    )
+        .into_response()
 }
 
 async fn registrar_did_document(State(state): State<AppState>) -> ApiResult<DidDocument> {
@@ -1138,11 +1205,33 @@ fn build_resource_verify_and_publish_request_with_raw(
         nonce: request_nonce("resource-verify-and-publish"),
     })
     .map_err(ApiError::internal)?;
+    let admission_mode = state
+        .config
+        .security
+        .infrastructure_admission
+        .mode
+        .parse::<AdmissionMode>()
+        .map_err(|error| ApiError::internal(anyhow!(error)))?;
+    let admission_binding = state
+        .infrastructure_admission
+        .binding(
+            admission_mode,
+            &state.did,
+            &envelope,
+            &state.signing_key,
+            state
+                .config
+                .security
+                .infrastructure_admission
+                .allow_optional_legacy_fallback,
+        )
+        .map_err(|error| ApiError::internal(anyhow!(error)))?;
     Ok(ResourceVerifyAndPublishRequest {
         registrar_did: state.did.clone(),
         submission: root_submission,
         did_document_raw: Some(raw_did_document),
         upstream_auth: envelope,
+        admission_binding,
     })
 }
 

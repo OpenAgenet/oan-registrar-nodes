@@ -2901,6 +2901,7 @@ dependencies = [
  "ed25519-dalek",
  "oan-core",
  "oan-crypto",
+ "oan-protocol",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2972,6 +2973,18 @@ dependencies = [
  "oan-package",
  "serde",
  "serde_json",
+ "url",
+]
+
+[[package]]
+name = "oan-runtime-client"
+version = "1.2.1"
+dependencies = [
+ "oan-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3672,6 +3685,7 @@ dependencies = [
  "oan-credentials",
  "oan-crypto",
  "oan-protocol",
+ "oan-runtime-client",
  "oan-semantic-recommender",
  "oan-service-security",
  "oan-storage",
