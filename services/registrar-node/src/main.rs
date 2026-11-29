@@ -53,8 +53,9 @@ use oan_service_security::{
     DidControlVerificationContext, SignedRequestEnvelopeInput, VerificationRelationship,
 };
 use oan_storage::{
-    did_to_file_name, DatabaseBackend, DatabaseConfig, JsonStore, NamespacePageCursor,
-    PostgresJsonStore, QueryLimits, SqliteJsonStore,
+    did_to_file_name, CredentialIssuerLease, CredentialIssuerWriter, DatabaseBackend,
+    DatabaseConfig, JsonStore, NamespacePageCursor, PostgresJsonStore, QueryLimits,
+    SqliteJsonStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -75,6 +76,7 @@ struct AppState {
     stats_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
     infrastructure_admission: AdmissionState,
     credential_issuance_lock: Arc<tokio::sync::Mutex<()>>,
+    credential_issuer: Option<CredentialIssuerWriter>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -142,6 +144,13 @@ impl ApiError {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: error.into().to_string(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
         }
     }
 }
@@ -262,6 +271,12 @@ async fn async_main(config: Config) -> Result<()> {
         }
         _ => (None, None),
     };
+    let credential_issuer = CredentialIssuerWriter::from_environment(
+        sqlite.as_ref(),
+        postgres.as_ref(),
+        "registrar-registration-vc",
+    )
+    .await?;
     let state = AppState {
         data: JsonStore::new(&config.paths.data_dir),
         config: config.clone(),
@@ -274,6 +289,7 @@ async fn async_main(config: Config) -> Result<()> {
         stats_cache: Arc::new(tokio::sync::Mutex::new(None)),
         infrastructure_admission: AdmissionState::default(),
         credential_issuance_lock: Arc::new(tokio::sync::Mutex::new(())),
+        credential_issuer,
     };
     let admission_mode = config
         .security
@@ -435,7 +451,12 @@ async fn ready(State(state): State<AppState>) -> Response {
         .mode
         .parse::<AdmissionMode>()
         .unwrap_or(AdmissionMode::Required);
-    let ready = readiness(mode, &state.infrastructure_admission);
+    let admission_ready = readiness(mode, &state.infrastructure_admission);
+    let issuer_ready = match &state.credential_issuer {
+        Some(runtime) => runtime.acquire(Utc::now().timestamp_millis()).await.is_ok(),
+        None => true,
+    };
+    let ready = admission_ready && issuer_ready;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -446,10 +467,38 @@ async fn ready(State(state): State<AppState>) -> Response {
         Json(json!({
             "status": if ready { "ready" } else { "not_ready" },
             "admissionMode": state.config.security.infrastructure_admission.mode,
-            "rootAdmissionReady": ready,
+            "rootAdmissionReady": admission_ready,
+            "credentialIssuerReady": issuer_ready,
         })),
     )
         .into_response()
+}
+
+async fn acquire_credential_issuer_lease(
+    state: &AppState,
+) -> Result<Option<CredentialIssuerLease>> {
+    match &state.credential_issuer {
+        Some(runtime) => runtime
+            .acquire(Utc::now().timestamp_millis())
+            .await
+            .map(Some)
+            .map_err(Into::into),
+        None => Ok(None),
+    }
+}
+
+async fn assert_credential_issuer_lease(
+    state: &AppState,
+    lease: Option<&CredentialIssuerLease>,
+) -> Result<()> {
+    match (&state.credential_issuer, lease) {
+        (Some(runtime), Some(lease)) => runtime
+            .assert_current(lease, Utc::now().timestamp_millis())
+            .await
+            .map_err(Into::into),
+        (None, None) => Ok(()),
+        _ => Err(anyhow!("credential_issuer_lease_missing")),
+    }
 }
 
 async fn registrar_did_document(State(state): State<AppState>) -> ApiResult<DidDocument> {
@@ -480,6 +529,9 @@ async fn register_resource_with_raw_document(
     submission: ResourceRegistrationSubmission,
     verified_did_document: VerifiedWireDidDocument,
 ) -> ApiResult<Value> {
+    let issuer_lease = acquire_credential_issuer_lease(&state)
+        .await
+        .map_err(|_| ApiError::unavailable("credential_issuer_not_ready"))?;
     validate_resource_routing_code(&submission.resource_did, &state.did)
         .map_err(ApiError::bad_request)?;
     submission.validate_shape().map_err(ApiError::bad_request)?;
@@ -572,6 +624,9 @@ async fn register_resource_with_raw_document(
     if let Some(access) = build_registration_credential_access(&state, &submission).await {
         record["registrationCredentialAccess"] = access;
     }
+    assert_credential_issuer_lease(&state, issuer_lease.as_ref())
+        .await
+        .map_err(|_| ApiError::unavailable("credential_issuer_lease_lost"))?;
     write_resource_record(&state, &record).await?;
     if submission
         .did_document
@@ -2285,6 +2340,9 @@ async fn api_issue_registration_credential(
     AxumPath(resource_did): AxumPath<String>,
     Json(request): Json<RegistrationCredentialIssueRequest>,
 ) -> ApiResult<Value> {
+    let issuer_lease = acquire_credential_issuer_lease(&state)
+        .await
+        .map_err(|_| ApiError::unavailable("credential_issuer_not_ready"))?;
     verify_registration_credential_issue_request(&state, &resource_did, &request).await?;
     let issuance_request = json!({
         "resourceDid": request.challenge.resource_did,
@@ -2381,6 +2439,9 @@ async fn api_issue_registration_credential(
             );
             record["registrationCredentialIssuance"] =
                 serde_json::to_value(&issuance).map_err(ApiError::internal)?;
+            assert_credential_issuer_lease(&state, issuer_lease.as_ref())
+                .await
+                .map_err(|_| ApiError::unavailable("credential_issuer_lease_lost"))?;
             write_resource_record(&state, &record).await?;
             (
                 intent_id,
@@ -2434,6 +2495,9 @@ async fn api_issue_registration_credential(
             }
             record["registrationCredentialIssuance"] =
                 serde_json::to_value(issuance).map_err(ApiError::internal)?;
+            assert_credential_issuer_lease(&state, issuer_lease.as_ref())
+                .await
+                .map_err(|_| ApiError::unavailable("credential_issuer_lease_lost"))?;
             write_resource_record(&state, &record).await?;
             return Err(ApiError::bad_request("credential_issue_intent_stale"));
         }
@@ -2445,6 +2509,9 @@ async fn api_issue_registration_credential(
         record["registrationCredential"] = response["credential"].clone();
         record["registrationCredentialIssuance"] =
             serde_json::to_value(issuance).map_err(ApiError::internal)?;
+        assert_credential_issuer_lease(&state, issuer_lease.as_ref())
+            .await
+            .map_err(|_| ApiError::unavailable("credential_issuer_lease_lost"))?;
         write_resource_record(&state, &record).await?;
     }
     Ok(Json(response))
