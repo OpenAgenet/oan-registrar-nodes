@@ -22,6 +22,7 @@ oan-semantic-recommender.workspace = true
 oan-service-security.workspace = true
 oan-storage.workspace = true
 reqwest.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

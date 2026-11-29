@@ -75,7 +75,7 @@ async fn establish(input: &WorkerInput, boot_id: &str) -> Result<u64, String> {
     let request_id_value = request_id("infrastructure-admission");
     let cryptosuite = match input.signing_key.crypto_suite() {
         CryptoSuite::Sm2Sm3 => "oan-sm2-sm3-jcs-2026",
-        _ => "oan-eddsa-jcs-2026",
+        _ => "eddsa-jcs-2022",
     };
     let mut challenge_value = json!({
         "profile": INFRASTRUCTURE_ADMISSION_CHALLENGE_PROFILE,

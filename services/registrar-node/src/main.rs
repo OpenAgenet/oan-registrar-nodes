@@ -19,11 +19,15 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
 use futures::TryStreamExt;
-use oan_core::{CapabilityTagTree, CryptoSuite, DidDocument, ResourceType};
+use oan_core::{CapabilityTagTree, CryptoSuite, DataIntegrityProof, DidDocument, ResourceType};
 use oan_credentials::{
-    sign_credential, validate_resource_registration_credential, CredentialStatusReference,
-    ExternalIdentifierReference, OanIdentity, OanResourceRegistrationCredential,
-    ResourceRegistrationCredentialSubject,
+    sign_eddsa_jcs_credential, validate_current_credential_structure,
+    validate_resource_registration_credential, CredentialGenerationRecord,
+    CredentialGenerationStatus, CredentialIssuanceIntent, CredentialIssuanceIntentStatus,
+    CredentialIssuanceLedger, CredentialProof, CredentialSchemaReference,
+    CredentialStatusReference, ExternalIdentifierReference, OanIdentity,
+    OanResourceRegistrationCredential, ResourceRegistrationCredentialSubject, OAN_VC_CONTEXTS,
+    VC_RESOURCE_REGISTRATION,
 };
 use oan_crypto::{
     hash_json_with_suite, signing_key_from_private_key_jwk,
@@ -31,11 +35,12 @@ use oan_crypto::{
     verifying_key_from_method, SigningKey, VerifiedWireDidDocument,
 };
 use oan_protocol::{
-    validate_resource_routing_code, HealthResponse, RegistrationCredentialQueryRequest,
-    ResourceRegistrationSubmission, ResourceVerifyAndPublishRequest, OAN_RESOURCE_PROTOCOL_VERSION,
+    validate_resource_routing_code, CredentialIssueControl, HealthResponse,
+    RegistrationCredentialQueryRequest, ResourceRegistrationSubmission,
+    ResourceVerifyAndPublishRequest, OAN_RESOURCE_PROTOCOL_VERSION,
     PATH_ROOT_RESOURCES_VERIFY_AND_PUBLISH, PROTOCOL_REGISTRATION_CREDENTIAL_QUERY_V1,
-    PURPOSE_CONTROLLER_AUTHORIZATION_REGISTRATION, PURPOSE_REGISTRATION_CREDENTIAL_QUERY,
-    PURPOSE_VERIFY_AND_PUBLISH,
+    PURPOSE_CONTROLLER_AUTHORIZATION_REGISTRATION, PURPOSE_REGISTRATION_CREDENTIAL_ISSUE,
+    PURPOSE_REGISTRATION_CREDENTIAL_QUERY, PURPOSE_VERIFY_AND_PUBLISH,
 };
 use oan_semantic_recommender::{
     normalize_capability_tags, RegistrationSuggestionContext, RegistrationSuggestionInput,
@@ -54,7 +59,7 @@ use oan_storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Instant};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 #[derive(Clone)]
@@ -69,6 +74,7 @@ struct AppState {
     recommender: Arc<SemanticRecommender>,
     stats_cache: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
     infrastructure_admission: AdmissionState,
+    credential_issuance_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -156,6 +162,37 @@ type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
 
 const REGISTRATION_CREDENTIAL_QUERY_MAX_CLOCK_SKEW_SECONDS: i64 = 300;
 const REGISTRATION_CREDENTIAL_QUERY_NONCE_TTL_SECONDS: i64 = 600;
+const REGISTRATION_CREDENTIAL_ISSUE_MAX_CLOCK_SKEW_SECONDS: i64 = 300;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegistrationCredentialIssueChallenge {
+    resource_did: String,
+    controller_did: String,
+    verification_method: String,
+    purpose: String,
+    audience: String,
+    control: CredentialIssueControl,
+    nonce: String,
+    created: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegistrationCredentialIssueRequest {
+    challenge: RegistrationCredentialIssueChallenge,
+    controller_did_document: DidDocument,
+    proof: DataIntegrityProof,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegistrationCredentialIssuanceState {
+    #[serde(flatten)]
+    ledger: CredentialIssuanceLedger,
+    #[serde(default)]
+    responses: BTreeMap<String, Value>,
+}
 
 fn main() -> Result<()> {
     let cli = oan_config::NodeCli::parse();
@@ -236,6 +273,7 @@ async fn async_main(config: Config) -> Result<()> {
         recommender: Arc::new(SemanticRecommender::new()?),
         stats_cache: Arc::new(tokio::sync::Mutex::new(None)),
         infrastructure_admission: AdmissionState::default(),
+        credential_issuance_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     let admission_mode = config
         .security
@@ -292,6 +330,14 @@ async fn async_main(config: Config) -> Result<()> {
         .route(
             "/resources/{did}/registration-credential",
             post(api_registration_credential),
+        )
+        .route(
+            "/resources/{did}/registration-credential/issue",
+            post(api_issue_registration_credential),
+        )
+        .route(
+            "/credentials/{status_id}/status",
+            get(api_registration_credential_status_by_id),
         )
         .route("/capability-tree", get(api_capability_tree))
         .route("/capability-tags/suggest", post(api_suggest_tags))
@@ -476,8 +522,39 @@ async fn register_resource_with_raw_document(
     let did_document_hash =
         hash_json_with_suite(state.signing_key.crypto_suite(), &submission.did_document)
             .map_err(ApiError::internal)?;
-    let registration_credential =
-        issue_resource_registration_credential(&state, &submission, &did_document_hash)?;
+    let credential_id = format!("urn:uuid:{}", random_uuid_v4());
+    let status_id = random_opaque_status_id();
+    let issued_at = Utc::now();
+    let registration_credential = issue_resource_registration_credential(
+        &state,
+        &submission,
+        &did_document_hash,
+        &credential_id,
+        &status_id,
+        issued_at,
+    )?;
+    let credential_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &registration_credential)
+            .map_err(ApiError::internal)?
+    );
+    let mut issuance = RegistrationCredentialIssuanceState::default();
+    issuance.ledger.generation = 1;
+    issuance.ledger.current_credential_id = Some(credential_id.clone());
+    issuance.ledger.credentials.insert(
+        credential_id.clone(),
+        CredentialGenerationRecord {
+            generation: 1,
+            credential_id: credential_id.clone(),
+            status_id,
+            status: CredentialGenerationStatus::Active,
+            reason: None,
+            previous_credential_id: None,
+            replacement_credential_id: None,
+            issued_at,
+            credential_digest,
+        },
+    );
     let mut record = json!({
         "resourceDid": submission.resource_did,
         "resourceType": submission.resource_type,
@@ -488,6 +565,7 @@ async fn register_resource_with_raw_document(
         "didDocument": submission.did_document,
         "authorizedDomains": authorized_domains,
         "registrationCredential": registration_credential,
+        "registrationCredentialIssuance": issuance,
         "rootResponse": body,
         "submittedAt": chrono::Utc::now()
     });
@@ -1240,8 +1318,10 @@ fn issue_resource_registration_credential(
     state: &AppState,
     submission: &ResourceRegistrationSubmission,
     did_document_hash: &str,
+    credential_id: &str,
+    status_id: &str,
+    issued_at: DateTime<Utc>,
 ) -> std::result::Result<Value, ApiError> {
-    let issued_at = chrono::Utc::now();
     let key_id = format!("{}#key-1", state.did);
     let authorized_domains = submission
         .did_document
@@ -1267,10 +1347,6 @@ fn issue_resource_registration_credential(
         .as_ref()
         .map(|metadata| metadata.subject_type.clone())
         .ok_or_else(|| ApiError::bad_request("resource_subject_type_missing"))?;
-    let credential_id = format!(
-        "urn:oan:credential:resource-registration:{}",
-        did_to_file_name(&submission.resource_did).trim_end_matches(".json")
-    );
     let subject = ResourceRegistrationCredentialSubject {
         id: submission.resource_did.clone(),
         resource_type: submission.resource_type.clone(),
@@ -1296,24 +1372,42 @@ fn issue_resource_registration_credential(
             .unwrap_or("active")
             .to_owned(),
     };
+    sign_resource_registration_credential(
+        state,
+        subject,
+        credential_id,
+        status_id,
+        issued_at,
+        &key_id,
+    )
+}
+
+fn sign_resource_registration_credential(
+    state: &AppState,
+    subject: ResourceRegistrationCredentialSubject,
+    credential_id: &str,
+    status_id: &str,
+    issued_at: DateTime<Utc>,
+    key_id: &str,
+) -> std::result::Result<Value, ApiError> {
+    let subject_did = subject.id.clone();
     let mut credential = OanResourceRegistrationCredential {
-        context: vec![
-            "https://www.w3.org/2018/credentials/v1".to_owned(),
-            "https://openagenet.xyz/did-oan-specs/v1".to_owned(),
-            "https://w3id.org/security/suites/ed25519-2020/v1".to_owned(),
-        ],
-        id: Some(credential_id.clone()),
+        context: OAN_VC_CONTEXTS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        id: credential_id.to_owned(),
         credential_type: vec![
             "VerifiableCredential".to_owned(),
-            "OANResourceRegistrationCredential".to_owned(),
+            VC_RESOURCE_REGISTRATION.to_owned(),
         ],
         issuer: state.did.clone(),
-        issuance_date: issued_at,
-        expiration_date: None,
+        valid_from: issued_at,
+        valid_until: None,
         credential_subject: subject,
         credential_status: Some(CredentialStatusReference {
             id: format!(
-                "{}/resources/{}/status",
+                "{}/credentials/{}/status",
                 state
                     .config
                     .server
@@ -1321,34 +1415,233 @@ fn issue_resource_registration_credential(
                     .as_deref()
                     .unwrap_or("http://127.0.0.1:8000")
                     .trim_end_matches('/'),
-                did_to_file_name(&submission.resource_did)
+                status_id
             ),
-            status_type: "OANResourceRegistrationStatus2026".to_owned(),
-            credential_id: Some(credential_id),
-            subject_did: Some(submission.resource_did.clone()),
+            status_type: "OANCredentialStatus".to_owned(),
+            credential_id: Some(credential_id.to_owned()),
+            subject_did: Some(subject_did),
             issuer_did: Some(state.did.clone()),
-            status: Some("active".to_owned()),
-            updated_at: Some(issued_at),
             extra: Default::default(),
         }),
-        credential_schema: None,
-        proof: sign_credential(&json!({}), key_id.clone(), key_id, &state.signing_key)
-            .map_err(ApiError::internal)?,
+        credential_schema: Some(CredentialSchemaReference {
+            id: format!(
+                "https://www.openagenet.xyz/schemas/credentials/{VC_RESOURCE_REGISTRATION}.json"
+            ),
+            schema_type: "JsonSchema".to_owned(),
+        }),
+        proof: CredentialProof {
+            proof_type: "DataIntegrityProof".to_owned(),
+            cryptosuite: "eddsa-jcs-2022".to_owned(),
+            created: issued_at,
+            verification_method: key_id.to_owned(),
+            proof_purpose: "assertionMethod".to_owned(),
+            proof_value: "z1".to_owned(),
+        },
     };
     let mut unsigned = serde_json::to_value(&credential).map_err(ApiError::internal)?;
     unsigned
         .as_object_mut()
         .expect("credential serializes as object")
         .remove("proof");
-    credential.proof = sign_credential(
-        &unsigned,
-        format!("{}#key-1", state.did),
-        format!("{}#key-1", state.did),
-        &state.signing_key,
-    )
-    .map_err(ApiError::internal)?;
+    credential.proof =
+        sign_eddsa_jcs_credential(&unsigned, key_id.to_owned(), issued_at, &state.signing_key)
+            .map_err(ApiError::internal)?;
     validate_resource_registration_credential(&credential).map_err(ApiError::internal)?;
     serde_json::to_value(credential).map_err(ApiError::internal)
+}
+
+fn issue_resource_registration_credential_from_record(
+    state: &AppState,
+    record: &Value,
+    credential_id: &str,
+    status_id: &str,
+    issued_at: DateTime<Utc>,
+) -> std::result::Result<Value, ApiError> {
+    let did_document: DidDocument = serde_json::from_value(
+        record
+            .get("didDocument")
+            .cloned()
+            .ok_or_else(|| ApiError::bad_request("resource_did_document_missing"))?,
+    )
+    .map_err(ApiError::internal)?;
+    let metadata = did_document
+        .oan_metadata
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("resource_metadata_missing"))?;
+    let subject = ResourceRegistrationCredentialSubject {
+        id: required_record_string(record, "resourceDid")?,
+        resource_type: serde_json::from_value(
+            record
+                .get("resourceType")
+                .cloned()
+                .ok_or_else(|| ApiError::bad_request("resource_type_missing"))?,
+        )
+        .map_err(ApiError::internal)?,
+        subject_type: metadata.subject_type.clone(),
+        registrar_did: state.did.clone(),
+        did_document_hash: required_record_string(record, "didDocumentHash")?,
+        metadata_hash: required_record_string(record, "metadataHash")?,
+        package_hash: required_record_string(record, "packageHash")?,
+        package_version: required_record_string(record, "packageVersion")?,
+        hash_algorithm: "sha256".to_owned(),
+        authorized_domains: metadata.authorized_domains.clone(),
+        external_identifiers: metadata
+            .external_identifiers
+            .iter()
+            .map(|value| ExternalIdentifierReference {
+                id: value.id.clone(),
+            })
+            .collect(),
+        lifecycle_state: metadata
+            .lifecycle_state
+            .clone()
+            .unwrap_or_else(|| "active".to_owned()),
+    };
+    sign_resource_registration_credential(
+        state,
+        subject,
+        credential_id,
+        status_id,
+        issued_at,
+        &format!("{}#key-1", state.did),
+    )
+}
+
+fn required_record_string(record: &Value, field: &str) -> std::result::Result<String, ApiError> {
+    record
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::bad_request(format!("resource_{field}_missing")))
+}
+
+fn issuance_state_from_record(
+    record: &Value,
+) -> std::result::Result<RegistrationCredentialIssuanceState, ApiError> {
+    if let Some(value) = record.get("registrationCredentialIssuance") {
+        return serde_json::from_value(value.clone()).map_err(ApiError::internal);
+    }
+    let Some(credential) = record.get("registrationCredential") else {
+        return Ok(RegistrationCredentialIssuanceState::default());
+    };
+    if validate_current_credential_structure(credential).is_err() {
+        return Ok(RegistrationCredentialIssuanceState::default());
+    }
+    let credential_id = credential
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::internal(anyhow!("current_credential_id_missing")))?
+        .to_owned();
+    let status_url = credential
+        .pointer("/credentialStatus/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::internal(anyhow!("current_credential_status_missing")))?;
+    let status_id = status_url
+        .trim_end_matches('/')
+        .split('/')
+        .nth_back(1)
+        .ok_or_else(|| ApiError::internal(anyhow!("current_credential_status_invalid")))?
+        .to_owned();
+    let issued_at = credential
+        .get("validFrom")
+        .and_then(Value::as_str)
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&Utc))
+        .ok_or_else(|| ApiError::internal(anyhow!("current_credential_valid_from_invalid")))?;
+    let digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(CryptoSuite::Ed25519Sha256, credential).map_err(ApiError::internal)?
+    );
+    let mut result = RegistrationCredentialIssuanceState::default();
+    result.ledger.generation = 1;
+    result.ledger.current_credential_id = Some(credential_id.clone());
+    result.ledger.credentials.insert(
+        credential_id.clone(),
+        CredentialGenerationRecord {
+            generation: 1,
+            credential_id,
+            status_id,
+            status: CredentialGenerationStatus::Active,
+            reason: None,
+            previous_credential_id: None,
+            replacement_credential_id: None,
+            issued_at,
+            credential_digest: digest,
+        },
+    );
+    Ok(result)
+}
+
+fn credential_fact_digest(
+    state: &AppState,
+    record: &Value,
+) -> std::result::Result<String, ApiError> {
+    let facts = json!({
+        "resourceDid": record.get("resourceDid"),
+        "resourceType": record.get("resourceType"),
+        "didDocumentHash": record.get("didDocumentHash"),
+        "metadataHash": record.get("metadataHash"),
+        "packageHash": record.get("packageHash"),
+        "packageVersion": record.get("packageVersion"),
+        "didDocument": record.get("didDocument"),
+        "rootResponse": record.get("rootResponse"),
+    });
+    Ok(format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &facts)
+            .map_err(ApiError::internal)?
+    ))
+}
+
+fn validate_registration_credential_issue_eligibility(
+    record: &Value,
+) -> std::result::Result<(), ApiError> {
+    let did_document: DidDocument = serde_json::from_value(
+        record
+            .get("didDocument")
+            .cloned()
+            .ok_or_else(|| ApiError::forbidden("credential_issue_resource_state_unknown"))?,
+    )
+    .map_err(|_| ApiError::forbidden("credential_issue_resource_state_unknown"))?;
+    let lifecycle_state = did_document
+        .oan_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.lifecycle_state.as_deref())
+        .unwrap_or("active");
+    if lifecycle_state != "active" {
+        return Err(ApiError::forbidden("credential_issue_resource_not_active"));
+    }
+    if record
+        .pointer("/rootResponse/status")
+        .and_then(Value::as_str)
+        != Some("resource-verified-and-queued")
+    {
+        return Err(ApiError::forbidden(
+            "credential_issue_root_acceptance_unknown",
+        ));
+    }
+    Ok(())
+}
+
+fn random_uuid_v4() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn random_opaque_status_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|value| format!("{value:02x}")).collect()
 }
 
 async fn write_resource_record(
@@ -1917,6 +2210,341 @@ async fn api_registration_credential_status(
         "status": status,
         "observedAt": record.get("submittedAt").cloned().unwrap_or_else(|| json!(Utc::now())),
     })))
+}
+
+async fn api_registration_credential_status_by_id(
+    State(state): State<AppState>,
+    AxumPath(status_id): AxumPath<String>,
+) -> ApiResult<Value> {
+    if status_id.len() != 32 || !status_id.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return Err(ApiError::not_found("credential_status_not_found"));
+    }
+    for record in read_resource_records(&state)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        let Some(issuance) = record.get("registrationCredentialIssuance") else {
+            continue;
+        };
+        let issuance_state: RegistrationCredentialIssuanceState =
+            serde_json::from_value(issuance.clone()).map_err(ApiError::internal)?;
+        if let Some(generation) = issuance_state
+            .ledger
+            .credentials
+            .values()
+            .find(|generation| generation.status_id == status_id)
+        {
+            let updated_at = generation
+                .replacement_credential_id
+                .as_ref()
+                .and_then(|replacement_id| issuance_state.ledger.credentials.get(replacement_id))
+                .map(|replacement| replacement.issued_at)
+                .unwrap_or(generation.issued_at);
+            return Ok(Json(json!({
+                "issuerDid": state.did,
+                "credentialId": generation.credential_id,
+                "subjectDid": record.get("resourceDid"),
+                "state": generation.status,
+                "reasonCode": generation.reason,
+                "replacementCredentialId": generation.replacement_credential_id,
+                "updatedAt": updated_at,
+                "nextUpdate": Utc::now() + Duration::seconds(30),
+            })));
+        }
+    }
+    Err(ApiError::not_found("credential_status_not_found"))
+}
+
+async fn api_issue_registration_credential(
+    State(state): State<AppState>,
+    AxumPath(resource_did): AxumPath<String>,
+    Json(request): Json<RegistrationCredentialIssueRequest>,
+) -> ApiResult<Value> {
+    verify_registration_credential_issue_request(&state, &resource_did, &request).await?;
+    let issuance_request = json!({
+        "resourceDid": request.challenge.resource_did,
+        "controllerDid": request.challenge.controller_did,
+        "verificationMethod": request.challenge.verification_method,
+        "purpose": request.challenge.purpose,
+        "audience": request.challenge.audience,
+        "control": request.challenge.control,
+    });
+    let request_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &issuance_request)
+            .map_err(ApiError::internal)?
+    );
+    let scope = format!(
+        "{}|{}|{}|{:?}|{}",
+        state.did,
+        resource_did,
+        request.challenge.controller_did,
+        request.challenge.control.operation,
+        request.challenge.control.idempotency_key
+    );
+    let (intent_id, credential_id, status_id, issued_at, generation, fact_digest) = {
+        let _guard = state.credential_issuance_lock.lock().await;
+        let mut record = read_resource_record(&state, &resource_did)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::not_found("resource_not_found"))?;
+        let mut issuance = issuance_state_from_record(&record)?;
+        if let Some(result) = issuance.ledger.idempotency.get(&scope) {
+            if result.request_digest != request_digest {
+                return Err(ApiError::bad_request(
+                    "credential_issue_idempotency_conflict",
+                ));
+            }
+            return issuance
+                .responses
+                .get(&scope)
+                .cloned()
+                .map(Json)
+                .ok_or_else(|| ApiError::internal(anyhow!("credential_issue_result_missing")));
+        }
+        if let Some(intent) = issuance.ledger.intents.values().find(|intent| {
+            intent.status == CredentialIssuanceIntentStatus::Preparing
+                && intent.idempotency_scope == scope
+        }) {
+            if intent.request_digest != request_digest {
+                return Err(ApiError::bad_request(
+                    "credential_issue_idempotency_conflict",
+                ));
+            }
+            (
+                intent.intent_id.clone(),
+                intent.credential_id.clone(),
+                intent.status_id.clone(),
+                intent.created_at,
+                intent.generation,
+                intent.fact_digest.clone(),
+            )
+        } else {
+            if issuance
+                .ledger
+                .intents
+                .values()
+                .any(|intent| intent.status == CredentialIssuanceIntentStatus::Preparing)
+            {
+                return Err(ApiError::bad_request("credential_issue_in_progress"));
+            }
+            issuance
+                .ledger
+                .validate_operation(&request.challenge.control)
+                .map_err(ApiError::bad_request)?;
+            let intent_id = request_id("credential-issue-intent");
+            let credential_id = format!("urn:uuid:{}", random_uuid_v4());
+            let status_id = random_opaque_status_id();
+            let issued_at = Utc::now();
+            let generation = issuance.ledger.generation + 1;
+            let fact_digest = credential_fact_digest(&state, &record)?;
+            issuance.ledger.intents.insert(
+                intent_id.clone(),
+                CredentialIssuanceIntent {
+                    intent_id: intent_id.clone(),
+                    operation: request.challenge.control.operation,
+                    idempotency_scope: scope.clone(),
+                    request_digest: request_digest.clone(),
+                    fact_digest: fact_digest.clone(),
+                    generation,
+                    credential_id: credential_id.clone(),
+                    status_id: status_id.clone(),
+                    status: CredentialIssuanceIntentStatus::Preparing,
+                    created_at: issued_at,
+                    completed_at: None,
+                },
+            );
+            record["registrationCredentialIssuance"] =
+                serde_json::to_value(&issuance).map_err(ApiError::internal)?;
+            write_resource_record(&state, &record).await?;
+            (
+                intent_id,
+                credential_id,
+                status_id,
+                issued_at,
+                generation,
+                fact_digest,
+            )
+        }
+    };
+
+    let snapshot = read_resource_record(&state, &resource_did)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("resource_not_found"))?;
+    let credential = issue_resource_registration_credential_from_record(
+        &state,
+        &snapshot,
+        &credential_id,
+        &status_id,
+        issued_at,
+    )?;
+    let credential_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &credential)
+            .map_err(ApiError::internal)?
+    );
+    let response = json!({
+        "status": "issued",
+        "operation": request.challenge.control.operation,
+        "resourceDid": resource_did,
+        "generation": generation,
+        "credential": credential,
+    });
+    let response_digest = format!(
+        "sha256:{}",
+        hash_json_with_suite(state.signing_key.crypto_suite(), &response)
+            .map_err(ApiError::internal)?
+    );
+    {
+        let _guard = state.credential_issuance_lock.lock().await;
+        let mut record = read_resource_record(&state, &resource_did)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::not_found("resource_not_found"))?;
+        let mut issuance = issuance_state_from_record(&record)?;
+        if credential_fact_digest(&state, &record)? != fact_digest {
+            if let Some(intent) = issuance.ledger.intents.get_mut(&intent_id) {
+                intent.status = CredentialIssuanceIntentStatus::Stale;
+            }
+            record["registrationCredentialIssuance"] =
+                serde_json::to_value(issuance).map_err(ApiError::internal)?;
+            write_resource_record(&state, &record).await?;
+            return Err(ApiError::bad_request("credential_issue_intent_stale"));
+        }
+        issuance
+            .ledger
+            .complete(&intent_id, credential_digest, response_digest, Utc::now())
+            .map_err(ApiError::bad_request)?;
+        issuance.responses.insert(scope, response.clone());
+        record["registrationCredential"] = response["credential"].clone();
+        record["registrationCredentialIssuance"] =
+            serde_json::to_value(issuance).map_err(ApiError::internal)?;
+        write_resource_record(&state, &record).await?;
+    }
+    Ok(Json(response))
+}
+
+async fn verify_registration_credential_issue_request(
+    state: &AppState,
+    resource_did: &str,
+    request: &RegistrationCredentialIssueRequest,
+) -> std::result::Result<(), ApiError> {
+    let challenge = &request.challenge;
+    challenge
+        .control
+        .validate()
+        .map_err(ApiError::bad_request)?;
+    if challenge.resource_did != resource_did
+        || challenge.purpose != PURPOSE_REGISTRATION_CREDENTIAL_ISSUE
+        || challenge.audience != state.did
+        || challenge.nonce.len() < 16
+        || challenge.created
+            > Utc::now() + Duration::seconds(REGISTRATION_CREDENTIAL_ISSUE_MAX_CLOCK_SKEW_SECONDS)
+        || Utc::now()
+            > challenge.created
+                + Duration::seconds(REGISTRATION_CREDENTIAL_ISSUE_MAX_CLOCK_SKEW_SECONDS)
+        || request.controller_did_document.id != challenge.controller_did
+        || request.proof.proof_purpose != "capabilityInvocation"
+        || request.proof.creator != challenge.verification_method
+        || request.proof.verification_method.as_deref()
+            != Some(challenge.verification_method.as_str())
+    {
+        return Err(ApiError::bad_request(
+            "invalid_registration_credential_issue_request",
+        ));
+    }
+    let record = read_resource_record(state, resource_did)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("resource_not_found"))?;
+    validate_registration_credential_issue_eligibility(&record)?;
+    let authoritative_document: DidDocument = serde_json::from_value(
+        record
+            .get("didDocument")
+            .cloned()
+            .ok_or_else(|| ApiError::forbidden("credential_issue_authority_unknown"))?,
+    )
+    .map_err(ApiError::internal)?;
+    let expected_controller = authoritative_document
+        .oan_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.controller_did.as_deref())
+        .unwrap_or(resource_did);
+    if challenge.controller_did != expected_controller {
+        return Err(ApiError::forbidden(
+            "credential_issue_controller_not_current",
+        ));
+    }
+    let method = find_relationship_method(
+        &request.controller_did_document,
+        VerificationRelationship::CapabilityInvocation,
+        Some(&challenge.verification_method),
+    )
+    .or_else(|_| {
+        find_relationship_method(
+            &request.controller_did_document,
+            VerificationRelationship::AssertionMethod,
+            Some(&challenge.verification_method),
+        )
+    })
+    .map_err(|_| ApiError::unauthorized("invalid_controller_signature"))?;
+    let verifying_key = verifying_key_from_method(method)
+        .map_err(|_| ApiError::unauthorized("invalid_controller_signature"))?;
+    if expected_controller == resource_did {
+        let expected_hash =
+            hash_json_with_suite(state.signing_key.crypto_suite(), &authoritative_document)
+                .map_err(ApiError::internal)?;
+        let actual_hash = hash_json_with_suite(
+            state.signing_key.crypto_suite(),
+            &request.controller_did_document,
+        )
+        .map_err(ApiError::internal)?;
+        if expected_hash != actual_hash {
+            return Err(ApiError::forbidden(
+                "credential_issue_controller_not_current",
+            ));
+        }
+    } else {
+        let access = record
+            .get("registrationCredentialAccess")
+            .and_then(Value::as_object)
+            .ok_or_else(|| ApiError::forbidden("credential_issue_authority_unknown"))?;
+        if access.get("controllerDid").and_then(Value::as_str) != Some(expected_controller)
+            || access
+                .get("verifiedVerificationMethod")
+                .and_then(Value::as_str)
+                != Some(challenge.verification_method.as_str())
+            || access
+                .get("verifiedControllerMethodHash")
+                .and_then(Value::as_str)
+                != Some(
+                    hash_json_with_suite(state.signing_key.crypto_suite(), method)
+                        .map_err(ApiError::internal)?
+                        .as_str(),
+                )
+        {
+            return Err(ApiError::forbidden(
+                "credential_issue_controller_not_current",
+            ));
+        }
+    }
+    verify_payload_with_proof(challenge, &request.proof, &verifying_key)
+        .map_err(|_| ApiError::unauthorized("invalid_controller_signature"))?;
+    verify_and_store_nonce(
+        &state.config.paths.registration_credential_query_nonce_file,
+        &challenge.nonce,
+        challenge.created,
+        Utc::now(),
+        REGISTRATION_CREDENTIAL_QUERY_NONCE_TTL_SECONDS,
+    )
+    .map_err(|error| {
+        if error.to_string().contains("nonce_replayed") {
+            ApiError::forbidden("registration_credential_issue_replay")
+        } else {
+            ApiError::bad_request("invalid_registration_credential_issue_request")
+        }
+    })
 }
 
 fn public_resource_record_projection(record: &Value) -> Value {

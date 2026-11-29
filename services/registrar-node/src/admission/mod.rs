@@ -124,7 +124,7 @@ impl AdmissionState {
             "type": "DataIntegrityProof",
             "cryptosuite": match signing_key.crypto_suite() {
                 CryptoSuite::Sm2Sm3 => "oan-sm2-sm3-jcs-2026",
-                _ => "oan-eddsa-jcs-2026",
+                _ => "eddsa-jcs-2022",
             },
             "verificationMethod": verification_method_id,
             "proofPurpose": "authentication",
