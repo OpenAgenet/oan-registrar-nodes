@@ -1319,7 +1319,8 @@ fn issue_resource_registration_credential(
                     .server
                     .endpoint
                     .as_deref()
-                    .unwrap_or("http://127.0.0.1:8000"),
+                    .unwrap_or("http://127.0.0.1:8000")
+                    .trim_end_matches('/'),
                 did_to_file_name(&submission.resource_did)
             ),
             status_type: "OANResourceRegistrationStatus2026".to_owned(),
