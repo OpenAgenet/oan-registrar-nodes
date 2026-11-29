@@ -21,7 +21,7 @@ use chrono::{DateTime, Datelike, Duration, Utc};
 use futures::TryStreamExt;
 use oan_core::{CapabilityTagTree, CryptoSuite, DataIntegrityProof, DidDocument, ResourceType};
 use oan_credentials::{
-    sign_eddsa_jcs_credential, validate_current_credential_structure,
+    ed25519_public_key_multibase, sign_eddsa_jcs_credential, validate_current_credential_structure,
     validate_resource_registration_credential, CredentialGenerationRecord,
     CredentialGenerationStatus, CredentialIssuanceIntent, CredentialIssuanceIntentStatus,
     CredentialIssuanceLedger, CredentialProof, CredentialSchemaReference,
@@ -1322,7 +1322,7 @@ fn issue_resource_registration_credential(
     status_id: &str,
     issued_at: DateTime<Utc>,
 ) -> std::result::Result<Value, ApiError> {
-    let key_id = format!("{}#key-1", state.did);
+    let key_id = credential_signing_method(state)?;
     let authorized_domains = submission
         .did_document
         .oan_metadata
@@ -1382,6 +1382,30 @@ fn issue_resource_registration_credential(
     )
 }
 
+fn credential_signing_method(state: &AppState) -> std::result::Result<String, ApiError> {
+    let document: DidDocument = state
+        .data
+        .read("did-document.json")
+        .map_err(ApiError::internal)?;
+    let expected_multibase = ed25519_public_key_multibase(&state.signing_key.verifying_key())
+        .map_err(ApiError::internal)?;
+    document
+        .verification_method
+        .iter()
+        .find(|method| {
+            method.method_type == "Multikey"
+                && method.controller == state.did
+                && method.public_key_jwk.is_none()
+                && method.public_key_multibase.as_deref() == Some(expected_multibase.as_str())
+                && document
+                    .assertion_method
+                    .iter()
+                    .any(|method_id| method_id == &method.id)
+        })
+        .map(|method| method.id.clone())
+        .ok_or_else(|| ApiError::internal(anyhow!("registrar_credential_multikey_missing")))
+}
+
 fn sign_resource_registration_credential(
     state: &AppState,
     subject: ResourceRegistrationCredentialSubject,
@@ -1430,6 +1454,7 @@ fn sign_resource_registration_credential(
             schema_type: "JsonSchema".to_owned(),
         }),
         proof: CredentialProof {
+            context: OAN_VC_CONTEXTS.map(str::to_owned).to_vec(),
             proof_type: "DataIntegrityProof".to_owned(),
             cryptosuite: "eddsa-jcs-2022".to_owned(),
             created: issued_at,
@@ -1503,7 +1528,7 @@ fn issue_resource_registration_credential_from_record(
         credential_id,
         status_id,
         issued_at,
-        &format!("{}#key-1", state.did),
+        &credential_signing_method(state)?,
     )
 }
 

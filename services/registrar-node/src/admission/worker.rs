@@ -89,7 +89,7 @@ async fn establish(input: &WorkerInput, boot_id: &str) -> Result<u64, String> {
         "endpoint": input.endpoint,
         "didDocumentStableHash": input.did_document_hash,
         "clientNonce": request_nonce("infrastructure-admission"),
-        "supportedVpProfiles": ["oan-vp-v1"],
+        "supportedVpProfiles": ["oan-vp"],
         "supportedCryptosuites": [cryptosuite],
         "supportedProtocolVersions": ["1.0"]
     });
