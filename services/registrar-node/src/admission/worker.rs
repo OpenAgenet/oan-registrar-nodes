@@ -280,3 +280,4 @@ async fn verify_grant(
     verify_bytes_multibase(&key, bytes.as_bytes(), &grant.proof.proof_value)
         .map_err(|_| "admission_node_signature_invalid".to_owned())
 }
+
