@@ -18,6 +18,11 @@ root_endpoint = "http://localhost:8000"
 [security.upstream]
 root_did = "did:oan:QwErT:7YpQm9Kx2VnRb6Ts3WfHa4Cd5Ej8LgNz"
 
+[security.credential_revocation]
+enabled = false
+publish_mode = "root_proxy"
+retry_seconds = 5
+
 
 [stats_report]
 enabled = false
@@ -32,6 +37,7 @@ records_dir = "../../data/registrar/resource-records"
 identity_file = "../../data/registrar/identity.json"
 controller_authorization_nonce_file = "../../data/registrar/controller-authorization-nonces.json"
 registration_credential_query_nonce_file = "../../data/registrar/registration-credential-query-nonces.json"
+credential_revocation_nonce_file = "../../data/registrar/credential-revocation-nonces.json"
 database_url = "postgres://postgres:postgres@127.0.0.1:5432/oan_registrar"
 
 # Optional runtime overrides; omitted values preserve the previous node defaults.

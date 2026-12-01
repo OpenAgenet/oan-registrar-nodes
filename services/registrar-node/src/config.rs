@@ -55,6 +55,46 @@ pub(super) struct SecurityConfig {
     pub upstream: UpstreamSecurityConfig,
     #[serde(default)]
     pub infrastructure_admission: InfrastructureAdmissionConfig,
+    #[serde(default)]
+    pub credential_revocation: CredentialRevocationConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CredentialRevocationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub issuer_state_id: Option<String>,
+    #[serde(default)]
+    pub publish_config_version: u64,
+    #[serde(default = "default_revocation_publish_mode")]
+    pub publish_mode: String,
+    #[serde(default)]
+    pub publisher_endpoint: Option<String>,
+    #[serde(default = "default_revocation_retry_seconds")]
+    pub retry_seconds: u64,
+}
+
+impl Default for CredentialRevocationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer_state_id: None,
+            publish_config_version: 0,
+            publish_mode: default_revocation_publish_mode(),
+            publisher_endpoint: None,
+            retry_seconds: default_revocation_retry_seconds(),
+        }
+    }
+}
+
+fn default_revocation_publish_mode() -> String {
+    "root_proxy".to_owned()
+}
+
+fn default_revocation_retry_seconds() -> u64 {
+    5
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -147,6 +187,8 @@ pub(super) struct PathConfig {
     pub controller_authorization_nonce_file: PathBuf,
     #[serde(default = "default_registration_credential_query_nonce_file")]
     pub registration_credential_query_nonce_file: PathBuf,
+    #[serde(default = "default_credential_revocation_nonce_file")]
+    pub credential_revocation_nonce_file: PathBuf,
     #[serde(default)]
     pub database_url: Option<String>,
 }
@@ -165,6 +207,10 @@ pub(super) fn default_controller_authorization_nonce_file() -> PathBuf {
 
 pub(super) fn default_registration_credential_query_nonce_file() -> PathBuf {
     PathBuf::from("../../data/registrar/registration-credential-query-nonces.json")
+}
+
+pub(super) fn default_credential_revocation_nonce_file() -> PathBuf {
+    PathBuf::from("../../data/registrar/credential-revocation-nonces.json")
 }
 
 pub(super) fn default_root_did() -> String {
@@ -211,6 +257,49 @@ pub(super) fn load_config_details(
             "security.infrastructure_admission.root_did_document_hash is required when enabled"
         ));
     }
+    if !matches!(
+        config.security.credential_revocation.publish_mode.as_str(),
+        "root_proxy" | "root_or_issuer" | "issuer_direct"
+    ) {
+        return Err(anyhow::anyhow!(
+            "invalid security.credential_revocation.publish_mode"
+        ));
+    }
+    if config.security.credential_revocation.enabled {
+        if config.security.credential_revocation.publish_config_version == 0 {
+            return Err(anyhow::anyhow!(
+                "security.credential_revocation.publish_config_version must be greater than zero when enabled"
+            ));
+        }
+        let state_id = config
+            .security
+            .credential_revocation
+            .issuer_state_id
+            .as_deref()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "security.credential_revocation.issuer_state_id is required when enabled"
+                )
+            })?;
+        let normalized = state_id.strip_prefix("0x").unwrap_or(state_id);
+        if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(anyhow::anyhow!(
+                "invalid security.credential_revocation.issuer_state_id"
+            ));
+        }
+        if config.security.credential_revocation.publish_mode == "issuer_direct"
+            && config
+                .security
+                .credential_revocation
+                .publisher_endpoint
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(anyhow::anyhow!(
+                "security.credential_revocation.publisher_endpoint is required for issuer_direct"
+            ));
+        }
+    }
     if config.server.host.trim().is_empty() {
         return Err(anyhow::anyhow!("server.host is required"));
     }
@@ -237,6 +326,8 @@ pub(super) fn load_config_details(
         resolve_relative(base, &config.paths.controller_authorization_nonce_file);
     config.paths.registration_credential_query_nonce_file =
         resolve_relative(base, &config.paths.registration_credential_query_nonce_file);
+    config.paths.credential_revocation_nonce_file =
+        resolve_relative(base, &config.paths.credential_revocation_nonce_file);
     if let Some(database_url) = config.paths.database_url.as_mut() {
         *database_url = resolve_database_url(base, database_url);
     }
@@ -319,6 +410,30 @@ const FIELDS: &[oan_config::Field] = &[
         kind: oan_config::Kind::U64,
     },
     oan_config::Field {
+        path: "security.credential_revocation.enabled",
+        kind: oan_config::Kind::Bool,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.issuer_state_id",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.publish_config_version",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.publish_mode",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.publisher_endpoint",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "security.credential_revocation.retry_seconds",
+        kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
         path: "stats_report.enabled",
         kind: oan_config::Kind::Bool,
     },
@@ -360,6 +475,10 @@ const FIELDS: &[oan_config::Field] = &[
     },
     oan_config::Field {
         path: "paths.registration_credential_query_nonce_file",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "paths.credential_revocation_nonce_file",
         kind: oan_config::Kind::String,
     },
     oan_config::Field {
