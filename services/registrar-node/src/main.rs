@@ -1828,24 +1828,48 @@ async fn read_resource_records(state: &AppState) -> Result<Vec<Value>> {
             .await
             .map_err(Into::into);
     }
-    Ok(state
-        .data
-        .read("resource-records/index.json")
-        .unwrap_or_else(|_| {
-            let mut records = Vec::new();
-            if let Ok(entries) =
-                std::fs::read_dir(state.config.paths.data_dir.join("resource-records"))
-            {
-                for entry in entries.flatten() {
-                    if entry.path().extension().and_then(|value| value.to_str()) == Some("json") {
-                        if let Ok(value) = JsonStore::new(".").read(entry.path()) {
-                            records.push(value);
-                        }
-                    }
+    let resource_dir = state.config.paths.data_dir.join("resource-records");
+    let mut records = BTreeMap::new();
+    let legacy_index_path = resource_dir.join("index.json");
+    if legacy_index_path.exists() {
+        let legacy: Value = state.data.read("resource-records/index.json")?;
+        let legacy = legacy
+            .as_array()
+            .ok_or_else(|| anyhow!("resource_record_legacy_index_invalid"))?;
+        for (index, record) in legacy.iter().enumerate() {
+            let key = record
+                .get("resourceDid")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("\0legacy-{index:020}"));
+            records.insert(key, record.clone());
+        }
+    }
+    match std::fs::read_dir(&resource_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let name = path.file_name().and_then(|value| value.to_str());
+                if !path.is_file()
+                    || path.extension().and_then(|value| value.to_str()) != Some("json")
+                    || name == Some("index.json")
+                {
+                    continue;
                 }
+                let record: Value = state.data.read(&path)?;
+                let key = record
+                    .get("resourceDid")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("\0file-{}", name.unwrap_or_default()));
+                records.insert(key, record);
             }
-            records
-        }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(records.into_values().collect())
 }
 
 async fn read_resource_record_page(
@@ -1912,7 +1936,7 @@ async fn read_resource_record_page(
         Err(error) => return Err(error.into()),
     };
     names.sort();
-    if !names.is_empty() {
+    if !names.is_empty() && !matches!(cursor, Some(ResourceRecordPageCursor::LegacyIndex(_))) {
         let after = match cursor {
             Some(ResourceRecordPageCursor::File(name)) => Some(name.as_str()),
             None => None,
@@ -1934,11 +1958,14 @@ async fn read_resource_record_page(
                     .map_err(|error| anyhow!("resource_record_read_failed:{name}:{error}"))?,
             );
         }
+        let legacy_index_exists = resource_dir.join("index.json").exists();
         let next_cursor = if has_more {
             page_names
                 .last()
                 .cloned()
                 .map(ResourceRecordPageCursor::File)
+        } else if legacy_index_exists {
+            Some(ResourceRecordPageCursor::LegacyIndex(0))
         } else {
             None
         };
@@ -1961,11 +1988,20 @@ async fn read_resource_record_page(
         None => 0,
         _ => return Err(anyhow!("resource_record_page_cursor_invalid")),
     };
-    let items = records
-        .get(offset..offset.saturating_add(requested_limit).min(records.len()))
-        .unwrap_or_default()
-        .to_vec();
-    let next_offset = offset.saturating_add(items.len());
+    let mut items = Vec::with_capacity(requested_limit);
+    let mut next_offset = offset;
+    while next_offset < records.len() && items.len() < requested_limit {
+        let record = &records[next_offset];
+        next_offset = next_offset.saturating_add(1);
+        let has_current_file = record
+            .get("resourceDid")
+            .and_then(Value::as_str)
+            .map(|did| resource_dir.join(did_to_file_name(did)).exists())
+            .unwrap_or(false);
+        if !has_current_file {
+            items.push(record.clone());
+        }
+    }
     Ok(ResourceRecordPage {
         items,
         next_cursor: (next_offset < records.len())
@@ -1986,10 +2022,26 @@ async fn read_resource_record(state: &AppState, did: &str) -> Result<Option<Valu
             .await
             .map_err(Into::into);
     }
-    Ok(state
-        .data
-        .read(format!("resource-records/{}", did_to_file_name(did)))
-        .ok())
+    let relative_path = format!("resource-records/{}", did_to_file_name(did));
+    if state.config.paths.data_dir.join(&relative_path).exists() {
+        return Ok(Some(state.data.read(relative_path)?));
+    }
+    let legacy_index_path = state
+        .config
+        .paths
+        .data_dir
+        .join("resource-records/index.json");
+    if !legacy_index_path.exists() {
+        return Ok(None);
+    }
+    let records: Value = state.data.read("resource-records/index.json")?;
+    let records = records
+        .as_array()
+        .ok_or_else(|| anyhow!("resource_record_legacy_index_invalid"))?;
+    Ok(records
+        .iter()
+        .find(|record| record.get("resourceDid").and_then(Value::as_str) == Some(did))
+        .cloned())
 }
 
 async fn resource_record_count(state: &AppState) -> Result<usize> {
@@ -2985,6 +3037,13 @@ async fn prepare_credential_revocation_attempt(
     let issuer_state_id =
         oan_protocol::canonical_hex_32(issuer_state_id).map_err(|error| anyhow!(error))?;
     if item.issuer_state_id != issuer_state_id {
+        item.status = CredentialRevocationDeliveryStatus::DeadLetter;
+        item.last_error = Some("credential_revocation_issuer_generation_changed".to_owned());
+        item.next_attempt_at = None;
+        record["registrationCredentialIssuance"] = serde_json::to_value(issuance)?;
+        write_resource_record(state, &record)
+            .await
+            .map_err(|error| anyhow!(error.message))?;
         return Err(anyhow!("credential_revocation_issuer_state_changed"));
     }
     item.publish_mode = parse_revocation_publish_mode(&config.publish_mode)
