@@ -1944,7 +1944,7 @@ async fn read_resource_record_page(
         };
         let selected = names
             .into_iter()
-            .filter(|name| after.map_or(true, |after| name.as_str() > after))
+            .filter(|name| after.is_none_or(|after| name.as_str() > after))
             .take(requested_limit + 1)
             .collect::<Vec<_>>();
         let has_more = selected.len() > requested_limit;
@@ -2646,12 +2646,12 @@ async fn api_revoke_registration_credential(
         write_resource_record(&state, &record).await?;
         state.revocation_pending.lock().await.insert(resource_did);
         state.revocation_notify.notify_one();
-        return Ok(Json(json!({
+        Ok(Json(json!({
             "status": "revoked",
             "credentialId": credential_id,
             "requestId": request_id,
             "deliveryStatus": "ready",
-        })));
+        })))
     }
 }
 
@@ -3405,16 +3405,15 @@ async fn api_issue_registration_credential(
                     })?;
                 if previous.reason.as_deref() == Some("superseded") {
                     let outbox_key = format!("superseded:{previous_id}");
-                    if !issuance.revocation_outbox.contains_key(&outbox_key) {
-                        issuance.revocation_outbox.insert(
-                            outbox_key,
-                            new_credential_revocation_outbox(
-                                &state,
-                                &previous_id,
-                                "superseded",
-                                completed_at,
-                            )?,
-                        );
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        issuance.revocation_outbox.entry(outbox_key)
+                    {
+                        entry.insert(new_credential_revocation_outbox(
+                            &state,
+                            &previous_id,
+                            "superseded",
+                            completed_at,
+                        )?);
                         revocation_queued = true;
                     }
                 }
