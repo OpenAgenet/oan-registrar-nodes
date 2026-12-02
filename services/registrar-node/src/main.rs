@@ -4,10 +4,13 @@
 // Email: jlxufly@gmail.com
 
 mod admission;
+mod app;
 mod config;
+mod error;
 mod runtime_config;
 use admission::{readiness, spawn_worker, AdmissionMode, AdmissionState, WorkerInput};
 use config::*;
+use error::{ApiError, ApiResult};
 
 use anyhow::{anyhow, Result};
 use axum::{
@@ -126,75 +129,6 @@ struct ResourceRecordPage {
     items: Vec<Value>,
     next_cursor: Option<ResourceRecordPageCursor>,
 }
-
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
-#[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    message: String,
-}
-
-impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn unauthorized(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            message: message.into(),
-        }
-    }
-
-    fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            message: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message: message.into(),
-        }
-    }
-
-    fn internal(error: impl Into<anyhow::Error>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: error.into().to_string(),
-        }
-    }
-
-    fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-        }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorBody {
-                error: self.message,
-            }),
-        )
-            .into_response()
-    }
-}
-
-type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
 
 const REGISTRATION_CREDENTIAL_QUERY_MAX_CLOCK_SKEW_SECONDS: i64 = 300;
 const REGISTRATION_CREDENTIAL_QUERY_NONCE_TTL_SECONDS: i64 = 600;
@@ -359,50 +293,7 @@ async fn async_main(config: Config) -> Result<()> {
             state: state.infrastructure_admission.clone(),
         });
     }
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/registrar/did", get(registrar_did_document))
-        .route("/resources/register", post(register_resource_raw))
-        .route("/resources/submit", post(register_resource_raw))
-        .route("/registrar/status", get(api_status))
-        .route("/registrar/stats", get(api_stats))
-        .route("/registrar/root-authorization", get(api_root_authorization))
-        .route("/resources", get(api_resources))
-        .route("/resources/{did}", get(api_resource_detail))
-        .route(
-            "/resources/{did}/status",
-            get(api_registration_credential_status),
-        )
-        .route(
-            "/resources/{did}/registration-credential",
-            post(api_registration_credential),
-        )
-        .route(
-            "/resources/{did}/registration-credential/issue",
-            post(api_issue_registration_credential),
-        )
-        .route(
-            "/credentials/{status_id}/status",
-            get(api_registration_credential_status_by_id),
-        )
-        .route(
-            "/credentials/{credential_id}/revoke",
-            post(api_revoke_registration_credential),
-        )
-        .route("/capability-tree", get(api_capability_tree))
-        .route("/capability-tags/suggest", post(api_suggest_tags))
-        .route("/capability-tags/normalize", post(api_normalize_tags))
-        .route(
-            "/registration/domain-catalog",
-            get(api_registration_domain_catalog),
-        )
-        .route(
-            "/registration/suggestions",
-            post(api_registration_suggestions),
-        )
-        .layer(build_cors_layer(&config.cors)?)
-        .with_state(state.clone());
+    let app = app::build_router(&state)?;
 
     spawn_credential_revocation_worker(state.clone());
 
