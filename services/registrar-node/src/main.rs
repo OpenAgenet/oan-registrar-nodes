@@ -40,7 +40,8 @@ use oan_protocol::{
     CredentialRevocationOutboxRecord, CredentialRevocationPublishMode,
     CredentialRevocationPublishPayload, CredentialRevocationPublishRequest,
     CredentialRevocationPublishResultStatus, HealthResponse, RegistrationCredentialQueryRequest,
-    ResourceRegistrationSubmission, ResourceVerifyAndPublishRequest, OAN_RESOURCE_PROTOCOL_VERSION,
+    RegistrationCredentialRevokeRequest as CredentialRevokeRequest, ResourceRegistrationSubmission,
+    ResourceVerifyAndPublishRequest, OAN_RESOURCE_PROTOCOL_VERSION,
     PATH_ROOT_CREDENTIAL_REVOCATIONS_PUBLISH, PATH_ROOT_RESOURCES_VERIFY_AND_PUBLISH,
     PROTOCOL_REGISTRATION_CREDENTIAL_QUERY_V1, PURPOSE_CONTROLLER_AUTHORIZATION_REGISTRATION,
     PURPOSE_CREDENTIAL_REVOCATION_PUBLISH, PURPOSE_REGISTRATION_CREDENTIAL_ISSUE,
@@ -229,28 +230,6 @@ struct RegistrationCredentialIssuanceState {
     responses: BTreeMap<String, Value>,
     #[serde(default)]
     revocation_outbox: BTreeMap<String, CredentialRevocationOutboxRecord>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CredentialRevokeChallenge {
-    credential_id: String,
-    controller_did: String,
-    verification_method: String,
-    purpose: String,
-    audience: String,
-    reason_code: String,
-    idempotency_key: String,
-    nonce: String,
-    created: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CredentialRevokeRequest {
-    challenge: CredentialRevokeChallenge,
-    controller_did_document: DidDocument,
-    proof: DataIntegrityProof,
 }
 
 fn main() -> Result<()> {
@@ -2558,6 +2537,12 @@ async fn api_registration_credential_status_by_id(
                 .find(|generation| generation.status_id == status_id)
             {
                 let updated_at = generation.status_updated_at.unwrap_or(generation.issued_at);
+                let credential_digest =
+                    oan_protocol::credential_id_digest_hex(&state.did, &generation.credential_id);
+                let revocation = issuance_state
+                    .revocation_outbox
+                    .values()
+                    .find(|entry| entry.credential_id_digest == credential_digest);
                 return Ok(Json(json!({
                     "issuerDid": state.did,
                     "credentialId": generation.credential_id,
@@ -2565,6 +2550,8 @@ async fn api_registration_credential_status_by_id(
                     "state": generation.status,
                     "reasonCode": generation.reason,
                     "replacementCredentialId": generation.replacement_credential_id,
+                    "requestId": revocation.map(|entry| entry.request_id.as_str()),
+                    "deliveryStatus": revocation.map(|entry| entry.status),
                     "updatedAt": updated_at,
                     "nextUpdate": Utc::now() + Duration::seconds(30),
                 })));
@@ -2687,21 +2674,7 @@ fn verify_credential_revoke_request(
     request: &CredentialRevokeRequest,
 ) -> std::result::Result<(), ApiError> {
     let challenge = &request.challenge;
-    if challenge.purpose != "credential-revocation"
-        || challenge.audience != state.did
-        || challenge.nonce.len() < 16
-        || !(16..=256).contains(&challenge.idempotency_key.len())
-        || !matches!(
-            challenge.reason_code.as_str(),
-            "controller_request"
-                | "key_compromise"
-                | "policy_violation"
-                | "operator_action"
-                | "subject_decommissioned"
-                | "issuance_error"
-        )
-        || challenge.created > Utc::now() + Duration::seconds(300)
-        || Utc::now() > challenge.created + Duration::seconds(300)
+    if challenge.validate_at(&state.did, Utc::now()).is_err()
         || request.controller_did_document.id != challenge.controller_did
         || request.proof.proof_purpose != "capabilityInvocation"
         || request.proof.creator != challenge.verification_method
