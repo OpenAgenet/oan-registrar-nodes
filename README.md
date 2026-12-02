@@ -40,6 +40,17 @@ Key routes implemented by `services/registrar-node` include:
 For public browser workflows, the official website gateway exposes the current
 registration route at `https://www.openagenet.xyz/resources/register`.
 
+## Internal Module Map
+
+`services/registrar-node/src/main.rs` retains CLI parsing, runtime construction,
+listener startup, and shutdown control. `app` assembles the existing router and
+shared state; `registration` owns the registration transaction and upstream
+submission path; `controller_index` owns controller continuity projections;
+`catalog` owns capability and domain assistance; `status`, configuration, and
+error modules retain their supporting responsibilities. The private `tests`
+module preserves the original in-process test inventory. No public library API,
+wire contract, database schema, or cross-repository source dependency is added.
+
 ## Local Checks
 
 ```powershell
