@@ -25,6 +25,7 @@ use tokio::sync::Mutex as TokioMutex;
 static TEST_DID_SIGNING_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TEST_REGISTER_RESOURCE_LOCK: OnceLock<TokioMutex<()>> = OnceLock::new();
 
+
 fn test_ed25519_key(label: &str) -> ed25519_dalek::SigningKey {
     let mut seed = [0u8; 32];
     for (index, byte) in label.as_bytes().iter().enumerate() {
@@ -74,6 +75,7 @@ fn app_state(dir: &std::path::Path) -> AppState {
                 host: "127.0.0.1".to_owned(),
                 port: 8002,
                 endpoint: Some("http://127.0.0.1:8002".to_owned()),
+                credential_status_base_url: None,
             },
             cors: CorsConfig::default(),
             security: SecurityConfig {

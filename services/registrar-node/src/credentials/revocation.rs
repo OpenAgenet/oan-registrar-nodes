@@ -43,6 +43,19 @@ pub(crate) async fn api_registration_credential_status_by_id(
     if status_id.len() != 32 || !status_id.bytes().all(|value| value.is_ascii_hexdigit()) {
         return Err(ApiError::not_found("credential_status_not_found"));
     }
+    if let Some(index) = read_credential_status_index(&state, &status_id)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        if let Some(record) = read_resource_record(&state, &index.resource_did)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            if let Some(response) = credential_status_response(&state, &record, &status_id)? {
+                return Ok(Json(response));
+            }
+        }
+    }
     let mut cursor = None;
     loop {
         let page = read_resource_record_page(
@@ -53,36 +66,17 @@ pub(crate) async fn api_registration_credential_status_by_id(
         .await
         .map_err(ApiError::internal)?;
         for record in page.items {
-            let Some(issuance) = record.get("registrationCredentialIssuance") else {
-                continue;
-            };
-            let issuance_state: RegistrationCredentialIssuanceState =
-                serde_json::from_value(issuance.clone()).map_err(ApiError::internal)?;
-            if let Some(generation) = issuance_state
-                .ledger
-                .credentials
-                .values()
-                .find(|generation| generation.status_id == status_id)
-            {
-                let updated_at = generation.status_updated_at.unwrap_or(generation.issued_at);
-                let credential_digest =
-                    oan_protocol::credential_id_digest_hex(&state.did, &generation.credential_id);
-                let revocation = issuance_state
-                    .revocation_outbox
-                    .values()
-                    .find(|entry| entry.credential_id_digest == credential_digest);
-                return Ok(Json(json!({
-                    "issuerDid": state.did,
-                    "credentialId": generation.credential_id,
-                    "subjectDid": record.get("resourceDid"),
-                    "state": generation.status,
-                    "reasonCode": generation.reason,
-                    "replacementCredentialId": generation.replacement_credential_id,
-                    "requestId": revocation.map(|entry| entry.request_id.as_str()),
-                    "deliveryStatus": revocation.map(|entry| entry.status),
-                    "updatedAt": updated_at,
-                    "nextUpdate": Utc::now() + Duration::seconds(30),
-                })));
+            if let Some(response) = credential_status_response(&state, &record, &status_id)? {
+                if let Some(resource_did) = record.get("resourceDid").and_then(Value::as_str) {
+                    if let Err(error) =
+                        write_credential_status_index(&state, &status_id, resource_did).await
+                    {
+                        eprintln!(
+                            "credential status {status_id} resolved but index update is pending: {error}"
+                        );
+                    }
+                }
+                return Ok(Json(response));
             }
         }
         let Some(next_cursor) = page.next_cursor else {
@@ -91,6 +85,45 @@ pub(crate) async fn api_registration_credential_status_by_id(
         cursor = Some(next_cursor);
     }
     Err(ApiError::not_found("credential_status_not_found"))
+}
+
+fn credential_status_response(
+    state: &AppState,
+    record: &Value,
+    status_id: &str,
+) -> std::result::Result<Option<Value>, ApiError> {
+    let Some(issuance) = record.get("registrationCredentialIssuance") else {
+        return Ok(None);
+    };
+    let issuance_state: RegistrationCredentialIssuanceState =
+        serde_json::from_value(issuance.clone()).map_err(ApiError::internal)?;
+    let Some(generation) = issuance_state
+        .ledger
+        .credentials
+        .values()
+        .find(|generation| generation.status_id == status_id)
+    else {
+        return Ok(None);
+    };
+    let updated_at = generation.status_updated_at.unwrap_or(generation.issued_at);
+    let credential_digest =
+        oan_protocol::credential_id_digest_hex(&state.did, &generation.credential_id);
+    let revocation = issuance_state
+        .revocation_outbox
+        .values()
+        .find(|entry| entry.credential_id_digest == credential_digest);
+    Ok(Some(json!({
+        "issuerDid": state.did,
+        "credentialId": generation.credential_id,
+        "subjectDid": record.get("resourceDid"),
+        "state": generation.status,
+        "reasonCode": generation.reason,
+        "replacementCredentialId": generation.replacement_credential_id,
+        "requestId": revocation.map(|entry| entry.request_id.as_str()),
+        "deliveryStatus": revocation.map(|entry| entry.status),
+        "updatedAt": updated_at,
+        "nextUpdate": Utc::now() + Duration::seconds(30),
+    })))
 }
 
 pub(crate) async fn api_revoke_registration_credential(

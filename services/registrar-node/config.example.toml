@@ -2,6 +2,7 @@
 host = "127.0.0.1"
 port = 8001
 endpoint = "http://localhost:8001"
+credential_status_base_url = "http://localhost:8001"
 
 [cors]
 allowed_origins = [

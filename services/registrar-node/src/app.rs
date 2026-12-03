@@ -34,6 +34,10 @@ pub(crate) fn build_router(state: &AppState) -> Result<Router> {
             get(api_registration_credential_status_by_id),
         )
         .route(
+            "/registrar/credentials/{status_id}/status",
+            get(api_registration_credential_status_by_id),
+        )
+        .route(
             "/credentials/{credential_id}/revoke",
             post(api_revoke_registration_credential),
         )

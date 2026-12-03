@@ -33,6 +33,8 @@ pub(super) struct ServerConfig {
     pub port: u16,
     #[serde(default)]
     pub endpoint: Option<String>,
+    #[serde(default)]
+    pub credential_status_base_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -303,6 +305,9 @@ pub(super) fn load_config_details(
     if config.server.host.trim().is_empty() {
         return Err(anyhow::anyhow!("server.host is required"));
     }
+    if let Some(endpoint) = config.server.credential_status_base_url.as_deref() {
+        oan_config::validate_http_endpoint("server.credential_status_base_url", endpoint)?;
+    }
     if let Some(url) = config
         .paths
         .database_url
@@ -367,6 +372,10 @@ const FIELDS: &[oan_config::Field] = &[
     },
     oan_config::Field {
         path: "server.endpoint",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "server.credential_status_base_url",
         kind: oan_config::Kind::String,
     },
     oan_config::Field {

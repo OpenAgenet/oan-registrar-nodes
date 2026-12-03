@@ -94,7 +94,7 @@ pub(super) async fn register_resource_with_raw_document(
         CredentialGenerationRecord {
             generation: 1,
             credential_id: credential_id.clone(),
-            status_id,
+            status_id: status_id.clone(),
             status: CredentialGenerationStatus::Active,
             reason: None,
             previous_credential_id: None,
@@ -125,6 +125,14 @@ pub(super) async fn register_resource_with_raw_document(
         .await
         .map_err(|_| ApiError::unavailable("credential_issuer_lease_lost"))?;
     write_resource_record(&state, &record).await?;
+    if let Err(error) =
+        write_credential_status_index(&state, &status_id, &submission.resource_did).await
+    {
+        eprintln!(
+            "resource {} accepted but credential status index update is pending: {error}",
+            submission.resource_did
+        );
+    }
     if submission
         .did_document
         .oan_metadata
@@ -691,6 +699,55 @@ pub(super) async fn write_resource_record(
         )
         .map_err(ApiError::internal)?;
     Ok(())
+}
+
+pub(super) async fn write_credential_status_index(
+    state: &AppState,
+    status_id: &str,
+    resource_did: &str,
+) -> Result<()> {
+    let record = CredentialStatusIndexRecord {
+        resource_did: resource_did.to_owned(),
+    };
+    if let Some(sqlite) = &state.sqlite {
+        sqlite
+            .upsert_json(CREDENTIAL_STATUS_INDEX_NAMESPACE, status_id, &record)
+            .await?;
+        return Ok(());
+    }
+    if let Some(postgres) = &state.postgres {
+        postgres
+            .upsert_json(CREDENTIAL_STATUS_INDEX_NAMESPACE, status_id, &record)
+            .await?;
+        return Ok(());
+    }
+    state
+        .data
+        .write(format!("credential-status-index/{status_id}.json"), &record)?;
+    Ok(())
+}
+
+pub(super) async fn read_credential_status_index(
+    state: &AppState,
+    status_id: &str,
+) -> Result<Option<CredentialStatusIndexRecord>> {
+    if let Some(sqlite) = &state.sqlite {
+        return sqlite
+            .read_json(CREDENTIAL_STATUS_INDEX_NAMESPACE, status_id)
+            .await
+            .map_err(Into::into);
+    }
+    if let Some(postgres) = &state.postgres {
+        return postgres
+            .read_json(CREDENTIAL_STATUS_INDEX_NAMESPACE, status_id)
+            .await
+            .map_err(Into::into);
+    }
+    let path = format!("credential-status-index/{status_id}.json");
+    if !state.data.exists(&path) {
+        return Ok(None);
+    }
+    state.data.read(path).map(Some).map_err(Into::into)
 }
 
 pub(super) async fn read_resource_records(state: &AppState) -> Result<Vec<Value>> {

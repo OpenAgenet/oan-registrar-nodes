@@ -120,6 +120,13 @@ const CONTROLLER_INDEX_BACKFILL_PAGE_SIZE: u32 = 100;
 const CONTROLLER_INDEX_BACKFILL_MAX_RECORDS: usize = 500;
 const CONTROLLER_INDEX_BACKFILL_STATE_FILE: &str = "controller-index/backfill-state.json";
 const CREDENTIAL_REVOCATION_RECOVERY_PAGE_SIZE: u32 = 100;
+const CREDENTIAL_STATUS_INDEX_NAMESPACE: &str = "registrar.credential_status_index";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialStatusIndexRecord {
+    resource_did: String,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ControllerBackfillState {

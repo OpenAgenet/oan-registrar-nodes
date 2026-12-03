@@ -121,17 +121,7 @@ pub(crate) fn sign_resource_registration_credential(
         valid_until: None,
         credential_subject: subject,
         credential_status: Some(CredentialStatusReference {
-            id: format!(
-                "{}/credentials/{}/status",
-                state
-                    .config
-                    .server
-                    .endpoint
-                    .as_deref()
-                    .unwrap_or("http://127.0.0.1:8000")
-                    .trim_end_matches('/'),
-                status_id
-            ),
+            id: credential_status_url(&state.config.server, status_id),
             status_type: "OANCredentialStatus".to_owned(),
             credential_id: Some(credential_id.to_owned()),
             subject_did: Some(subject_did),
@@ -164,6 +154,19 @@ pub(crate) fn sign_resource_registration_credential(
             .map_err(ApiError::internal)?;
     validate_resource_registration_credential(&credential).map_err(ApiError::internal)?;
     serde_json::to_value(credential).map_err(ApiError::internal)
+}
+
+pub(crate) fn credential_status_url(config: &ServerConfig, status_id: &str) -> String {
+    format!(
+        "{}/credentials/{}/status",
+        config
+            .credential_status_base_url
+            .as_deref()
+            .or(config.endpoint.as_deref())
+            .unwrap_or("http://127.0.0.1:8000")
+            .trim_end_matches('/'),
+        status_id
+    )
 }
 
 pub(crate) fn issue_resource_registration_credential_from_record(
@@ -572,6 +575,12 @@ pub(crate) async fn api_issue_registration_credential(
             .await
             .map_err(|_| ApiError::unavailable("credential_issuer_lease_lost"))?;
         write_resource_record(&state, &record).await?;
+        if let Err(error) = write_credential_status_index(&state, &status_id, &resource_did).await {
+            eprintln!(
+                "credential {} issued but status index update is pending: {error}",
+                credential_id
+            );
+        }
         if revocation_queued {
             state
                 .revocation_pending
