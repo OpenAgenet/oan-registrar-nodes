@@ -59,6 +59,27 @@ pub(super) struct SecurityConfig {
     pub infrastructure_admission: InfrastructureAdmissionConfig,
     #[serde(default)]
     pub credential_revocation: CredentialRevocationConfig,
+    #[serde(default)]
+    pub credential_issuance: CredentialIssuanceConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CredentialIssuanceConfig {
+    #[serde(default = "default_credential_issuance_cryptosuite")]
+    pub cryptosuite: String,
+}
+
+impl Default for CredentialIssuanceConfig {
+    fn default() -> Self {
+        Self {
+            cryptosuite: default_credential_issuance_cryptosuite(),
+        }
+    }
+}
+
+fn default_credential_issuance_cryptosuite() -> String {
+    "eddsa-jcs-2022".to_owned()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -116,6 +137,8 @@ pub(super) struct InfrastructureAdmissionConfig {
     pub runtime_owner_pid: Option<u32>,
     #[serde(default)]
     pub root_did_document_hash: Option<String>,
+    #[serde(default = "default_admission_vp_cryptosuites")]
+    pub vp_cryptosuites: Vec<String>,
     #[serde(default = "default_admission_retry_seconds")]
     pub retry_seconds: u64,
 }
@@ -130,6 +153,7 @@ impl Default for InfrastructureAdmissionConfig {
             runtime_owner_uid: None,
             runtime_owner_pid: None,
             root_did_document_hash: None,
+            vp_cryptosuites: default_admission_vp_cryptosuites(),
             retry_seconds: default_admission_retry_seconds(),
         }
     }
@@ -141,6 +165,10 @@ fn default_infrastructure_admission_mode() -> String {
 
 fn default_admission_retry_seconds() -> u64 {
     5
+}
+
+fn default_admission_vp_cryptosuites() -> Vec<String> {
+    vec!["eddsa-jcs-2022".to_owned()]
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -185,6 +213,8 @@ pub(super) struct PathConfig {
     pub records_dir: PathBuf,
     #[serde(default = "default_identity_file")]
     pub identity_file: PathBuf,
+    #[serde(default)]
+    pub credential_signing_key_file: Option<PathBuf>,
     #[serde(default = "default_controller_authorization_nonce_file")]
     pub controller_authorization_nonce_file: PathBuf,
     #[serde(default = "default_registration_credential_query_nonce_file")]
@@ -259,12 +289,55 @@ pub(super) fn load_config_details(
             "security.infrastructure_admission.root_did_document_hash is required when enabled"
         ));
     }
+    if config
+        .security
+        .infrastructure_admission
+        .vp_cryptosuites
+        .is_empty()
+        || config
+            .security
+            .infrastructure_admission
+            .vp_cryptosuites
+            .iter()
+            .any(|suite| {
+                !matches!(
+                    suite.as_str(),
+                    "eddsa-jcs-2022" | "oan-sm2-sm3-jcs-2026" | "mldsa44-jcs-2024"
+                )
+            })
+        || {
+            let suites = &config.security.infrastructure_admission.vp_cryptosuites;
+            suites
+                .iter()
+                .enumerate()
+                .any(|(index, suite)| suites[..index].contains(suite))
+        }
+    {
+        return Err(anyhow::anyhow!(
+            "invalid security.infrastructure_admission.vp_cryptosuites"
+        ));
+    }
     if !matches!(
         config.security.credential_revocation.publish_mode.as_str(),
         "root_proxy" | "root_or_issuer" | "issuer_direct"
     ) {
         return Err(anyhow::anyhow!(
             "invalid security.credential_revocation.publish_mode"
+        ));
+    }
+    if !matches!(
+        config.security.credential_issuance.cryptosuite.as_str(),
+        "eddsa-jcs-2022" | "mldsa44-jcs-2024"
+    ) {
+        return Err(anyhow::anyhow!(
+            "invalid security.credential_issuance.cryptosuite"
+        ));
+    }
+    if config.security.credential_issuance.cryptosuite == "mldsa44-jcs-2024"
+        && config.paths.credential_signing_key_file.is_none()
+    {
+        return Err(anyhow::anyhow!(
+            "paths.credential_signing_key_file is required for mldsa44-jcs-2024 credential issuance"
         ));
     }
     if config.security.credential_revocation.enabled {
@@ -327,6 +400,9 @@ pub(super) fn load_config_details(
     config.paths.data_dir = resolve_relative(base, &config.paths.data_dir);
     config.paths.records_dir = resolve_relative(base, &config.paths.records_dir);
     config.paths.identity_file = resolve_relative(base, &config.paths.identity_file);
+    if let Some(path) = config.paths.credential_signing_key_file.as_mut() {
+        *path = resolve_relative(base, path);
+    }
     config.paths.controller_authorization_nonce_file =
         resolve_relative(base, &config.paths.controller_authorization_nonce_file);
     config.paths.registration_credential_query_nonce_file =
@@ -415,6 +491,10 @@ const FIELDS: &[oan_config::Field] = &[
         kind: oan_config::Kind::String,
     },
     oan_config::Field {
+        path: "security.infrastructure_admission.vp_cryptosuites",
+        kind: oan_config::Kind::List,
+    },
+    oan_config::Field {
         path: "security.infrastructure_admission.retry_seconds",
         kind: oan_config::Kind::U64,
     },
@@ -441,6 +521,10 @@ const FIELDS: &[oan_config::Field] = &[
     oan_config::Field {
         path: "security.credential_revocation.retry_seconds",
         kind: oan_config::Kind::U64,
+    },
+    oan_config::Field {
+        path: "security.credential_issuance.cryptosuite",
+        kind: oan_config::Kind::String,
     },
     oan_config::Field {
         path: "stats_report.enabled",
@@ -476,6 +560,10 @@ const FIELDS: &[oan_config::Field] = &[
     },
     oan_config::Field {
         path: "paths.identity_file",
+        kind: oan_config::Kind::String,
+    },
+    oan_config::Field {
+        path: "paths.credential_signing_key_file",
         kind: oan_config::Kind::String,
     },
     oan_config::Field {

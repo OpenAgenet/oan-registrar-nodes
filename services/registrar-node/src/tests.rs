@@ -86,6 +86,7 @@ fn app_state(dir: &std::path::Path) -> AppState {
                 },
                 infrastructure_admission: InfrastructureAdmissionConfig::default(),
                 credential_revocation: CredentialRevocationConfig::default(),
+                credential_issuance: CredentialIssuanceConfig::default(),
             },
             stats_report: StatsReportConfig::default(),
             upstream: UpstreamConfig {
@@ -95,6 +96,7 @@ fn app_state(dir: &std::path::Path) -> AppState {
                 data_dir: dir.to_path_buf(),
                 records_dir: dir.join("records"),
                 identity_file: dir.join("identity.json"),
+                credential_signing_key_file: None,
                 controller_authorization_nonce_file: dir
                     .join("controller-authorization-nonces.json"),
                 registration_credential_query_nonce_file: dir
@@ -108,6 +110,7 @@ fn app_state(dir: &std::path::Path) -> AppState {
             suite: CryptoSuite::Ed25519Sha256,
             key,
         },
+        credential_signing_key: CredentialSigningKey::Ed25519,
         sqlite: None,
         postgres: None,
         client: reqwest::Client::new(),
@@ -121,6 +124,8 @@ fn app_state(dir: &std::path::Path) -> AppState {
         stats_computations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
 }
+
+
 
 
 

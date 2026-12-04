@@ -30,18 +30,20 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use futures::TryStreamExt;
 use oan_core::{CapabilityTagTree, CryptoSuite, DataIntegrityProof, DidDocument, ResourceType};
 use oan_credentials::{
-    ed25519_public_key_multibase, sign_eddsa_jcs_credential, validate_current_credential_structure,
-    validate_resource_registration_credential, CredentialGenerationRecord,
-    CredentialGenerationStatus, CredentialIssuanceIntent, CredentialIssuanceIntentStatus,
-    CredentialIssuanceLedger, CredentialProof, CredentialSchemaReference,
-    CredentialStatusReference, ExternalIdentifierReference, OanIdentity,
+    ed25519_public_key_multibase, sign_eddsa_jcs_credential, sign_mldsa44_jcs_credential,
+    validate_current_credential_structure, validate_resource_registration_credential,
+    CredentialGenerationRecord, CredentialGenerationStatus, CredentialIssuanceIntent,
+    CredentialIssuanceIntentStatus, CredentialIssuanceLedger, CredentialProof,
+    CredentialSchemaReference, CredentialStatusReference, ExternalIdentifierReference, OanIdentity,
     OanResourceRegistrationCredential, ResourceRegistrationCredentialSubject, OAN_VC_CONTEXTS,
     VC_RESOURCE_REGISTRATION,
 };
+use oan_crypto::mldsa44::MlDsa44KeyPair;
 use oan_crypto::{
     hash_json_with_suite, signing_key_from_private_key_jwk,
     verify_did_document_proof_compatible_value_isolated, verify_payload_with_proof,
@@ -93,6 +95,7 @@ struct AppState {
     config: Config,
     did: String,
     signing_key: SigningKey,
+    credential_signing_key: CredentialSigningKey,
     sqlite: Option<SqliteJsonStore>,
     postgres: Option<PostgresJsonStore>,
     client: reqwest::Client,
@@ -103,6 +106,18 @@ struct AppState {
     credential_issuer: Option<CredentialIssuerWriter>,
     revocation_notify: Arc<Notify>,
     revocation_pending: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
+}
+
+#[derive(Clone)]
+enum CredentialSigningKey {
+    Ed25519,
+    MlDsa44(Arc<MlDsa44KeyPair>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MlDsa44CredentialSigningKeyFile {
+    seed: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -225,6 +240,7 @@ async fn async_main(config: Config) -> Result<()> {
         .map_err(|error| anyhow!("invalid registrar DID document profile: {error}"))?;
     let signing_key =
         signing_key_from_private_key_jwk(CryptoSuite::Ed25519Sha256, &identity.private_key_jwk)?;
+    let credential_signing_key = load_credential_signing_key(&config, &did_doc)?;
     // Public projection used by existing registration paths; identity.json remains authoritative.
     JsonStore::new(&config.paths.data_dir).write("did-document.json", &did_doc)?;
     let (sqlite, postgres) = match config.paths.database_url.as_deref() {
@@ -262,6 +278,7 @@ async fn async_main(config: Config) -> Result<()> {
         config: config.clone(),
         did: identity.did,
         signing_key,
+        credential_signing_key,
         sqlite,
         postgres,
         client: reqwest::Client::new(),
@@ -333,6 +350,48 @@ async fn async_main(config: Config) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn load_credential_signing_key(
+    config: &Config,
+    did_document: &DidDocument,
+) -> Result<CredentialSigningKey> {
+    if config.security.credential_issuance.cryptosuite == "eddsa-jcs-2022" {
+        return Ok(CredentialSigningKey::Ed25519);
+    }
+    let path = config
+        .paths
+        .credential_signing_key_file
+        .as_ref()
+        .ok_or_else(|| anyhow!("credential signing key file is required"))?;
+    let key_file: MlDsa44CredentialSigningKeyFile =
+        serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let seed = URL_SAFE_NO_PAD
+        .decode(key_file.seed)
+        .map_err(|_| anyhow!("invalid ML-DSA-44 credential signing seed"))?;
+    let seed: [u8; 32] = seed
+        .try_into()
+        .map_err(|_| anyhow!("invalid ML-DSA-44 credential signing seed length"))?;
+    let probe = MlDsa44KeyPair::from_seed("", seed);
+    let public_key_multibase = probe
+        .public_key_multibase()
+        .map_err(|error| anyhow!(error))?;
+    let verification_method = did_document
+        .verification_method
+        .iter()
+        .find(|method| {
+            method.method_type == "Multikey"
+                && method.controller == did_document.id
+                && method.public_key_multibase.as_deref() == Some(public_key_multibase.as_str())
+                && did_document
+                    .assertion_method
+                    .iter()
+                    .any(|method_id| method_id == &method.id)
+        })
+        .ok_or_else(|| anyhow!("registrar ML-DSA-44 assertion method missing"))?;
+    Ok(CredentialSigningKey::MlDsa44(Arc::new(
+        MlDsa44KeyPair::from_seed(verification_method.id.clone(), seed),
+    )))
 }
 
 fn build_cors_layer(config: &CorsConfig) -> Result<CorsLayer> {

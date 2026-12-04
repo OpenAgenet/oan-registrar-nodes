@@ -74,6 +74,9 @@ pub(crate) fn issue_resource_registration_credential(
 }
 
 pub(crate) fn credential_signing_method(state: &AppState) -> std::result::Result<String, ApiError> {
+    if let CredentialSigningKey::MlDsa44(key) = &state.credential_signing_key {
+        return Ok(key.verification_method().to_owned());
+    }
     let document: DidDocument = state
         .data
         .read("did-document.json")
@@ -149,6 +152,14 @@ pub(crate) fn sign_resource_registration_credential(
         .as_object_mut()
         .expect("credential serializes as object")
         .remove("proof");
+    if let CredentialSigningKey::MlDsa44(key) = &state.credential_signing_key {
+        unsigned["proof"] =
+            sign_mldsa44_jcs_credential(&unsigned, issued_at, key).map_err(ApiError::internal)?;
+        let parsed: OanResourceRegistrationCredential =
+            serde_json::from_value(unsigned.clone()).map_err(ApiError::internal)?;
+        validate_resource_registration_credential(&parsed).map_err(ApiError::internal)?;
+        return Ok(unsigned);
+    }
     credential.proof =
         sign_eddsa_jcs_credential(&unsigned, key_id.to_owned(), issued_at, &state.signing_key)
             .map_err(ApiError::internal)?;

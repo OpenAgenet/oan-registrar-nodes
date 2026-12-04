@@ -24,6 +24,9 @@ enabled = false
 publish_mode = "root_proxy"
 retry_seconds = 5
 
+[security.credential_issuance]
+cryptosuite = "eddsa-jcs-2022"
+
 
 [stats_report]
 enabled = false
