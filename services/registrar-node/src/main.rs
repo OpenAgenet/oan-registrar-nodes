@@ -117,7 +117,12 @@ enum CredentialSigningKey {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MlDsa44CredentialSigningKeyFile {
+    algorithm: String,
+    #[serde(rename = "verificationMethodId")]
+    verification_method_id: String,
     seed: String,
+    #[serde(rename = "publicKeyMultibase")]
+    public_key_multibase: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -366,6 +371,9 @@ fn load_credential_signing_key(
         .ok_or_else(|| anyhow!("credential signing key file is required"))?;
     let key_file: MlDsa44CredentialSigningKeyFile =
         serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    if key_file.algorithm != "ML-DSA-44" {
+        return Err(anyhow!("invalid ML-DSA-44 credential signing key"));
+    }
     let seed = URL_SAFE_NO_PAD
         .decode(key_file.seed)
         .map_err(|_| anyhow!("invalid ML-DSA-44 credential signing seed"))?;
@@ -376,6 +384,9 @@ fn load_credential_signing_key(
     let public_key_multibase = probe
         .public_key_multibase()
         .map_err(|error| anyhow!(error))?;
+    if key_file.public_key_multibase != public_key_multibase {
+        return Err(anyhow!("registrar ML-DSA-44 public key mismatch"));
+    }
     let verification_method = did_document
         .verification_method
         .iter()
@@ -389,6 +400,9 @@ fn load_credential_signing_key(
                     .any(|method_id| method_id == &method.id)
         })
         .ok_or_else(|| anyhow!("registrar ML-DSA-44 assertion method missing"))?;
+    if key_file.verification_method_id != verification_method.id {
+        return Err(anyhow!("registrar ML-DSA-44 verification method mismatch"));
+    }
     Ok(CredentialSigningKey::MlDsa44(Arc::new(
         MlDsa44KeyPair::from_seed(verification_method.id.clone(), seed),
     )))
