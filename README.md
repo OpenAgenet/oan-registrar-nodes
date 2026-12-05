@@ -1,10 +1,29 @@
 # OAN Registrar Node
 
-Registrar service workspace for OpenAgenet (OAN), an open infrastructure project
-for the Internet of Agents (IoA). A Registrar node is the admission-facing
-service that accepts resource registration submissions, validates DID and
-resource metadata, checks authorized-domain coverage, and forwards verified
-packages to Root for publication and distribution.
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+Registrar service workspace for OpenAgenet (OAN). A Registrar accepts resource
+and controller registrations, validates identity and authorization evidence,
+issues registration credentials, and submits verified resource packages to
+Root for publication.
+
+Registrar is the write-facing boundary between resource owners and the OAN
+publication network. It turns a user-controlled identity, DID Document,
+resource description, proof material, and optional controller authorization
+into a normalized package that Root can verify without trusting the submitter's
+local environment.
+
+The service also owns the operational lifecycle of the registration credential.
+It can expose the current credential under the registered access policy,
+publish status, revoke a credential, track revocation delivery, and issue a new
+credential without changing the resource DID. This lets applications distinguish
+resource identity continuity from the validity of one particular credential.
+
+Node operators deploy a Registrar with an explicit authorized-domain scope and
+its own OAN infrastructure identity. After Root starts, the Registrar presents
+its Root authorization VC in a connection-bound VP before it participates in
+the network. Community users normally interact with Registrar through the SDK,
+Community Skill, or website Register page.
 
 This repository owns:
 
@@ -21,9 +40,44 @@ own authorized-domain scope with DID-control checks and Root verification. It
 also exposes metadata assistance used by the official website Register page and
 community skill.
 
+## Current Capabilities
+
+- registration of Agent Service, Skill, MCP Server, and Tool/API resources
+- self-controlled and controller-authorized registration workflows
+- DID continuity, resource proof, metadata, and authorized-domain validation
+- W3C VC registration credential issuance with Ed25519 or ML-DSA-44
+- registration credential status, retrieval, reissuance, and revocation
+- durable lifecycle records and delivery status for revocation publication
+- VP-based admission to Root with Ed25519, SM2, or ML-DSA-44 presentations
+- capability-tree, tag normalization, domain catalog, and registration hints
+- typed configuration with offline validation and redacted inspection
+
+These capabilities form a complete registration pipeline:
+
+1. normalize and validate the submitted DID Document and resource metadata;
+2. verify resource control, optional controller authority, proof digests,
+   version continuity, and authorized-domain coverage;
+3. construct the Root-facing package and submit it through the protected
+   service path;
+4. persist the local resource, credential, controller, and delivery records;
+5. expose status and credential access to authorized callers while assisting
+   future updates, revocation, and reissuance.
+
+The metadata assistance APIs reuse the current Root capability tree and
+Registrar domain catalog. They can suggest or normalize tags, identify missing
+registration facts, and improve descriptions, but the resource owner remains
+responsible for endpoints, authorization claims, licenses, maintainers, and
+other authoritative facts.
+
+Credential issuance and node admission are deliberately separate. The
+Registrar may issue a resource registration VC using the configured Ed25519 or
+ML-DSA-44 suite, while its own VP admission to Root can independently negotiate
+Ed25519, SM2, or ML-DSA-44 according to the node identity and Root policy.
+
 Key routes implemented by `services/registrar-node` include:
 
 - `GET /health`
+- `GET /ready`
 - `GET /registrar/did`
 - `GET /registrar/status`
 - `GET /registrar/stats`
@@ -32,10 +86,16 @@ Key routes implemented by `services/registrar-node` include:
 - `POST /resources/submit`
 - `GET /resources`
 - `GET /resources/{did}`
+- `GET /resources/{did}/status`
+- `POST /resources/{did}/registration-credential`
+- `POST /resources/{did}/registration-credential/issue`
+- `GET /credentials/{status_id}/status`
+- `POST /credentials/{credential_id}/revoke`
 - `GET /capability-tree`
 - `POST /capability-tags/suggest`
 - `POST /capability-tags/normalize`
 - `GET /registration/domain-catalog`
+- `POST /registration/suggestions`
 
 For public browser workflows, the official website gateway exposes the current
 registration route at `https://www.openagenet.xyz/resources/register`.
@@ -51,7 +111,19 @@ error modules retain their supporting responsibilities. The private `tests`
 module preserves the original in-process test inventory. No public library API,
 wire contract, database schema, or cross-repository source dependency is added.
 
-## Local Checks
+## Configuration
+
+```powershell
+registrar-node --config services/registrar-node/config.example.toml check-config
+registrar-node --config services/registrar-node/config.example.toml print-effective-config
+```
+
+The service reads one UTF-8 TOML file. Scalar environment overrides use the
+`OAN_REGISTRAR__...` prefix. Offline checks reject unknown fields and invalid
+runtime, admission, credential-issuance, and revocation settings before the
+service opens its database or contacts Root.
+
+## Build and Test
 
 ```powershell
 cargo fmt --all --check
@@ -69,43 +141,3 @@ identity material.
 
 This core service repository is licensed under `Apache-2.0`. Brand and
 official-node identity rights are reserved separately.
-
-
-## Typed configuration and offline checks
-
-The service loads one UTF-8 TOML file. Precedence is code defaults, TOML,
-legacy database-pool environment variables (where applicable), then `OAN_REGISTRAR__...`
-scalar environment overrides. `--config` selects the file; it does not silently
-create one when missing. Unknown fields, duplicate aliases, invalid types and
-invalid runtime capacities are rejected. Configuration changes require restart.
-
-```text
-registrar-node --config services/registrar-node/config.example.toml check-config
-registrar-node --config services/registrar-node/config.example.toml print-effective-config
-```
-
-These commands run without starting Tokio, opening a database, reading identity
-material, connecting upstream, creating directories or writing runtime state.
-The effective-config command prints redacted JSON plus per-field sources;
-it is for inspection, not a round-trippable deployment file. URLs/endpoints and
-tokens are hidden. Preserve the original protected configuration for deployment.
-
-The old positional config path remains accepted. Relative paths remain based on
-the configuration directory. `OAN_REGISTRAR__RUNTIME__DID_VERIFICATION__WORKER_COUNT=4`
-is an example override, not the default. Omitted verification settings retain
-6 workers, a bounded queue of 12, and 16 MiB worker stacks. Tokio retains an
-8 MiB stack; omitted Tokio worker/blocking counts retain runtime defaults.
-
-`[database.pool]` supports `max_connections` and `acquire_timeout_seconds`.
-PostgreSQL additionally supports `idle_timeout_seconds` and
-`max_lifetime_seconds`. Defaults remain PostgreSQL 8 / SQLite 32 connections,
-30 seconds acquisition timeout, and PostgreSQL idle/lifetime 30/300 seconds.
-Existing `OAN_POSTGRES_*` / `OAN_SQLITE_*` pool variables remain compatible;
-module-prefixed overrides take precedence. The backend still comes exclusively
-from `paths.database_url`; an absent/empty URL retains file storage.
-
-Remove previously unused `[node]` sections before enabling strict checks.
-Arrays remain TOML-only; environment list splitting is not supported.
-No identities, credentials, business records, nonce state or indexes are migrated.
-
-Remove unused `[security.submit]` and `security.upstream.protocol_label` fields. This change does not add admission limits or change upstream HTTP timeout policy.
